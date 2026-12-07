@@ -106,6 +106,12 @@ public:
         return g2p_.load_pronunciation_overrides(path);
     }
     uint64_t pronunciation_hash() const { return g2p_.pronunciation_hash(); }
+    bool is_in_lexicon(const std::string &word, char accent) const {
+        return g2p_.is_in_lexicon(word, accent);
+    }
+    std::string get_custom_override(const std::string &word) const {
+        return g2p_.get_custom_override(word);
+    }
 
     void set_compute_mode(NanoComputeMode m) { mode_ = m; }
     NanoComputeMode compute_mode() const { return mode_; }

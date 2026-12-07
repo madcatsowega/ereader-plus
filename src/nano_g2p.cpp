@@ -1192,6 +1192,41 @@ int NanoG2P::load_pronunciation_overrides(const std::string &path) {
     return count;
 }
 
+bool NanoG2P::is_in_lexicon(const std::string &raw, char accent) const {
+    if (raw.size() <= 1) return true;
+    const NanoLexicon &lex = (accent == 'b' && lex_gb_.is_loaded()) ? lex_gb_ : lex_us_;
+    std::vector<uint8_t> tmp;
+    if (raw.find('-') != std::string::npos) {
+        if (lookup_single(lex, raw, TAG_NN, accent, tmp)) return true;
+        size_t start = 0;
+        while (start < raw.size()) {
+            size_t dash = raw.find('-', start);
+            std::string part = (dash == std::string::npos) ? raw.substr(start) : raw.substr(start, dash - start);
+            if (!part.empty() && !is_in_lexicon(part, accent)) return false;
+            if (dash == std::string::npos) break;
+            start = dash + 1;
+        }
+        return true;
+    }
+    if (lookup_single(lex, raw, TAG_NN, accent, tmp)) return true;
+    if (accent == 'b' && &lex == &lex_gb_ && lex_us_.is_loaded()) {
+        if (lookup_single(lex_us_, raw, TAG_NN, accent, tmp)) return true;
+    }
+    return false;
+}
+
+std::string NanoG2P::get_custom_override(const std::string &raw) const {
+    if (custom_overrides_.empty() || raw.empty()) return "";
+    std::string lw = to_lower_ascii(raw);
+    auto it = custom_overrides_.find(lw);
+    if (it != custom_overrides_.end()) return it->second;
+    if (lw.size() > 2 && ends_with(lw, "'s")) {
+        it = custom_overrides_.find(lw.substr(0, lw.size() - 2));
+        if (it != custom_overrides_.end()) return it->second;
+    }
+    return "";
+}
+
 void NanoG2P::phonemize_word(const NanoLexicon &lex,
                              const std::string &raw,
                              uint8_t tag_id,

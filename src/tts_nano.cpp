@@ -1657,8 +1657,8 @@ bool NanoTtsEngine::load(const std::string &model_path,
         aux_d16_layers_.push_back(d);
     };
 
-    /* Register TextSide Q8 layers (keeps dur/lines/fin/frames + mapper.inp/rend.inp/rend.head 16-bit D16!)
-     * Host-gated Mel-LSD improved from 4.16 dB -> 3.34 dB with zero noise-floor change (p10=0.00001)! */
+    /* Register TextSide Q8 + D16 layers (keeps dur/lines/word_in/word_out/fin/frames + mapper.inp/rend.inp/rend.head 16-bit D16!)
+     * Offloading all 7 TextSide D16 layers to 330 MHz AUX speeds up brisk voices like Kokoro Emma & Heart with 0 diffs! */
     register_aux(impl_->text_convs[0].up_w);
     register_aux(impl_->text_convs[0].down_w);
     register_aux(impl_->text_convs[1].up_w);
@@ -1668,6 +1668,13 @@ bool NanoTtsEngine::load(const std::string &model_path,
     register_aux(impl_->attn_ff0_w);
     register_aux(impl_->attn_ff2_w);
     register_aux(impl_->text_feat_w);
+    register_aux_d16(impl_->text_word_in_w);
+    register_aux_d16(impl_->text_word_out_w);
+    register_aux_d16(impl_->text_fin_w);
+    register_aux_d16(impl_->text_frames[0].up_w);
+    register_aux_d16(impl_->text_frames[0].down_w);
+    register_aux_d16(impl_->text_frames[1].up_w);
+    register_aux_d16(impl_->text_frames[1].down_w);
 
     /* Load Mapper (80 fps) — pack ALL frame-rate matrices for 2x3 Q8MAC + AUX (and D16 for IO!) */
     ok &= read_q8_tensor(fp, dir, "mapper.inp.weight", impl_->mapper_inp_w, true, true);
@@ -1944,20 +1951,30 @@ bool NanoTtsEngine::synthesize_tokens(const std::vector<uint8_t> &ids,
         text_norm(buf.data(), L, 256, M.attn_n1_a.data(), M.attn_n1_b.data(), st_g, st_b, n1.data());
         run_frame_linear(n1.data(), L, M.attn_qkv_w, M.attn_qkv_b, qkv.data(), false);
 
-        /* 4 heads x 64 dims, layout [3, 4, 64] per position */
+        /* 4 heads x 64 dims — pack K_h & V_h contiguously [L, 64] so Q@K^T & attn@V stay L1-hot! */
         std::vector<float> scores(L);
+        std::vector<float> Kh((size_t)L * 64), Vh((size_t)L * 64);
         for (int h = 0; h < 4; h++) {
             const int qoff = h * 64;
             const int koff = 256 + h * 64;
             const int voff = 512 + h * 64;
+            for (int j = 0; j < L; j++) {
+                std::memcpy(Kh.data() + (size_t)j * 64, qkv.data() + (size_t)j * 768 + koff, 64 * sizeof(float));
+                std::memcpy(Vh.data() + (size_t)j * 64, qkv.data() + (size_t)j * 768 + voff, 64 * sizeof(float));
+            }
             for (int i = 0; i < L; i++) {
                 const float *qi = qkv.data() + (size_t)i * 768 + qoff;
                 float mx = -1e30f;
                 for (int j = 0; j < L; j++) {
-                    const float *kj = qkv.data() + (size_t)j * 768 + koff;
-                    float s = 0.0f;
-                    for (int d = 0; d < 64; d++) s += qi[d] * kj[d];
-                    s *= 0.125f; /* 1 / sqrt(64) */
+                    const float *kj = Kh.data() + (size_t)j * 64;
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    for (int d = 0; d < 64; d += 4) {
+                        s0 += qi[d + 0] * kj[d + 0];
+                        s1 += qi[d + 1] * kj[d + 1];
+                        s2 += qi[d + 2] * kj[d + 2];
+                        s3 += qi[d + 3] * kj[d + 3];
+                    }
+                    float s = (s0 + s1 + s2 + s3) * 0.125f; /* 1 / sqrt(64) */
                     scores[j] = s;
                     if (s > mx) mx = s;
                 }
@@ -1968,19 +1985,27 @@ bool NanoTtsEngine::synthesize_tokens(const std::vector<uint8_t> &ids,
                 std::memset(ci, 0, 64 * sizeof(float));
                 for (int j = 0; j < L; j++) {
                     float w = scores[j] * inv;
-                    const float *vj = qkv.data() + (size_t)j * 768 + voff;
-                    for (int d = 0; d < 64; d++) ci[d] += w * vj[d];
+                    if (w < 1e-6f) continue;
+                    const float *vj = Vh.data() + (size_t)j * 64;
+                    for (int d = 0; d < 64; d += 4) {
+                        ci[d + 0] += w * vj[d + 0];
+                        ci[d + 1] += w * vj[d + 1];
+                        ci[d + 2] += w * vj[d + 2];
+                        ci[d + 3] += w * vj[d + 3];
+                    }
                 }
             }
         }
         run_frame_linear(ctx.data(), L, M.attn_out_w, M.attn_out_b, out.data(), false);
         for (size_t k = 0; k < buf.size(); k++) buf[k] += out[k];
 
-        /* Feed-forward (256->512->256 with fused GELU on dual-core Q8MAC!) */
-        std::vector<float> n2((size_t)L * 256), ff1((size_t)L * 512);
+        /* Feed-forward (256->512->256 with fused GELU + (lo, hi) on dual-core Q8MAC!) */
+        std::vector<float> n2((size_t)L * 256), ff1((size_t)L * 512), flo(L), fhi(L);
         text_norm(buf.data(), L, 256, M.attn_n2_a.data(), M.attn_n2_b.data(), st_g, st_b, n2.data());
-        run_frame_linear(n2.data(), L, M.attn_ff0_w, M.attn_ff0_b, ff1.data(), false, true);
-        run_frame_linear(ff1.data(), L, M.attn_ff2_w, M.attn_ff2_b, out.data(), false, false);
+        run_frame_linear(n2.data(), L, M.attn_ff0_w, M.attn_ff0_b, ff1.data(), false, true,
+                         nullptr, nullptr, flo.data(), fhi.data());
+        run_frame_linear(ff1.data(), L, M.attn_ff2_w, M.attn_ff2_b, out.data(), false, false,
+                         flo.data(), fhi.data(), nullptr, nullptr);
         for (size_t k = 0; k < buf.size(); k++) buf[k] += out[k];
     };
 

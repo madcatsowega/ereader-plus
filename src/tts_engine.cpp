@@ -245,6 +245,19 @@ public:
         return true;
     }
 
+    bool is_lexicon_ready() {
+        if (!nano_engine_.is_loaded() && !nano_model_.empty() && !nano_voices_.empty() && !nano_lex_us_.empty()) {
+            /* Fast G2P-only path? We can reuse full load or light NanoG2P; full load is cached once! */
+            return ensure_nano_ready();
+        }
+        return nano_engine_.is_loaded();
+    }
+
+    const nano::NanoTtsEngine &nano_engine() const { return nano_engine_; }
+    std::string nano_lex_us() const { return nano_lex_us_; }
+    std::string nano_lex_gb() const { return nano_lex_gb_; }
+    std::string pron_path()   const { return pron_path_; }
+
     void set_pronunciation_path(const std::string &path) {
         pron_path_ = path;
         if (nano_engine_.is_loaded()) {
@@ -544,8 +557,73 @@ const char *TtsEngine::voice_desc(int voice_idx) {
     return kDescs[voice_idx];
 }
 
-std::string TtsEngine::cache_path_for(const std::string &text, int voice_idx, int speed_pct) const {
-    if (cache_dir_.empty()) return "";
+/* =========================================================================
+ * 4:1 IMA-ADPCM Codec (24 kHz speech = 12 KB/s -> ~300 MB per 7h novel!)
+ * ========================================================================= */
+static const int kImaIndexTable[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+static const int kImaStepTable[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+    3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+static void encode_ima_adpcm(const int16_t *pcm, size_t n, std::vector<uint8_t> &out) {
+    out.assign((n + 1) / 2, 0);
+    int pred = 0;
+    int idx = 0;
+    for (size_t i = 0; i < n; i++) {
+        int diff = (int)pcm[i] - pred;
+        int sign = 0;
+        if (diff < 0) { sign = 8; diff = -diff; }
+        int step = kImaStepTable[idx];
+        int delta = 0;
+        int vpdiff = step >> 3;
+        if (diff >= step) { delta |= 4; diff -= step; vpdiff += step; }
+        step >>= 1;
+        if (diff >= step) { delta |= 2; diff -= step; vpdiff += step; }
+        step >>= 1;
+        if (diff >= step) { delta |= 1; vpdiff += step; }
+        if (sign) pred -= vpdiff;
+        else      pred += vpdiff;
+        if (pred > 32767) pred = 32767;
+        else if (pred < -32768) pred = -32768;
+        idx += kImaIndexTable[delta];
+        if (idx < 0) idx = 0;
+        else if (idx > 88) idx = 88;
+        uint8_t nib = (uint8_t)(delta | sign);
+        if ((i & 1U) == 0) out[i >> 1] = nib;
+        else               out[i >> 1] |= (uint8_t)(nib << 4);
+    }
+}
+
+static void decode_ima_adpcm(const uint8_t *in, size_t n, int16_t *pcm) {
+    int pred = 0;
+    int idx = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t nib = ((i & 1U) == 0) ? (in[i >> 1] & 0x0FU) : ((in[i >> 1] >> 4) & 0x0FU);
+        int step = kImaStepTable[idx];
+        int vpdiff = step >> 3;
+        if (nib & 4) vpdiff += step;
+        if (nib & 2) vpdiff += (step >> 1);
+        if (nib & 1) vpdiff += (step >> 2);
+        if (nib & 8) pred -= vpdiff;
+        else         pred += vpdiff;
+        if (pred > 32767) pred = 32767;
+        else if (pred < -32768) pred = -32768;
+        idx += kImaIndexTable[nib];
+        if (idx < 0) idx = 0;
+        else if (idx > 88) idx = 88;
+        pcm[i] = (int16_t)pred;
+    }
+}
+
+std::string TtsEngine::cache_filename_for(const std::string &text, int voice_idx, int speed_pct) const {
     std::string key = text + "|" + std::to_string(voice_idx) + "|" + std::to_string(speed_pct) + "|v4";
     if (pron_hash_ != 0) {
         key += "|p" + std::to_string((unsigned long long)pron_hash_);
@@ -553,7 +631,17 @@ std::string TtsEngine::cache_path_for(const std::string &text, int voice_idx, in
     uint64_t h = fnv1a_64(key);
     char buf[32];
     std::snprintf(buf, sizeof(buf), "/%016llx.ttc", (unsigned long long)h);
-    return cache_dir_ + buf;
+    return std::string(buf);
+}
+
+std::string TtsEngine::cache_path_for(const std::string &text, int voice_idx, int speed_pct) const {
+    if (cache_dir_.empty()) return "";
+    return cache_dir_ + cache_filename_for(text, voice_idx, speed_pct);
+}
+
+std::string TtsEngine::baked_path_for(const std::string &book_id, const std::string &text, int voice_idx, int speed_pct) const {
+    if (audiobooks_dir_.empty() || book_id.empty()) return "";
+    return audiobooks_dir_ + "/" + book_id + cache_filename_for(text, voice_idx, speed_pct);
 }
 
 bool TtsEngine::load_from_cache(const std::string &path, SpeechChunk &chunk, std::vector<int16_t> &out_pcm) const {
@@ -562,7 +650,13 @@ bool TtsEngine::load_from_cache(const std::string &path, SpeechChunk &chunk, std
     if (!f) return false;
 
     uint8_t hdr[16];
-    if (std::fread(hdr, 1, 16, f) != 16 || std::memcmp(hdr, "TTC1", 4) != 0) {
+    if (std::fread(hdr, 1, 16, f) != 16) {
+        std::fclose(f);
+        return false;
+    }
+    bool is_v1 = (std::memcmp(hdr, "TTC1", 4) == 0);
+    bool is_v2 = (std::memcmp(hdr, "TTC2", 4) == 0);
+    if (!is_v1 && !is_v2) {
         std::fclose(f);
         return false;
     }
@@ -582,17 +676,28 @@ bool TtsEngine::load_from_cache(const std::string &path, SpeechChunk &chunk, std
         chunk.words[i].end_ms   = se[1];
     }
     out_pcm.resize(ns);
-    if (std::fread(out_pcm.data(), 2, ns, f) != ns) {
-        out_pcm.clear();
-        std::fclose(f);
-        return false;
+    if (is_v1) {
+        if (std::fread(out_pcm.data(), 2, ns, f) != ns) {
+            out_pcm.clear();
+            std::fclose(f);
+            return false;
+        }
+    } else {
+        size_t nb = (ns + 1U) / 2U;
+        std::vector<uint8_t> enc(nb);
+        if (std::fread(enc.data(), 1, nb, f) != nb) {
+            out_pcm.clear();
+            std::fclose(f);
+            return false;
+        }
+        decode_ima_adpcm(enc.data(), ns, out_pcm.data());
     }
     std::fclose(f);
     utime(path.c_str(), nullptr); /* Touch mtime for LRU */
     return true;
 }
 
-void TtsEngine::save_to_cache(const std::string &path, const SpeechChunk &chunk, const std::vector<int16_t> &pcm) {
+void TtsEngine::save_to_cache(const std::string &path, const SpeechChunk &chunk, const std::vector<int16_t> &pcm, bool prune_lru) {
     if (path.empty() || pcm.empty()) return;
     std::string tmp = path + ".tmp";
     FILE *f = std::fopen(tmp.c_str(), "wb");
@@ -601,7 +706,7 @@ void TtsEngine::save_to_cache(const std::string &path, const SpeechChunk &chunk,
     uint32_t sr = (uint32_t)sample_rate_;
     uint32_t nw = (uint32_t)chunk.words.size();
     uint32_t ns = (uint32_t)pcm.size();
-    std::fwrite("TTC1", 1, 4, f);
+    std::fwrite("TTC2", 1, 4, f);
     std::fwrite(&sr, 4, 1, f);
     std::fwrite(&nw, 4, 1, f);
     std::fwrite(&ns, 4, 1, f);
@@ -609,11 +714,13 @@ void TtsEngine::save_to_cache(const std::string &path, const SpeechChunk &chunk,
         uint32_t se[2] = { chunk.words[i].start_ms, chunk.words[i].end_ms };
         std::fwrite(se, 4, 2, f);
     }
-    std::fwrite(pcm.data(), 2, ns, f);
+    std::vector<uint8_t> enc;
+    encode_ima_adpcm(pcm.data(), ns, enc);
+    std::fwrite(enc.data(), 1, enc.size(), f);
     std::fclose(f);
     rename(tmp.c_str(), path.c_str());
 
-    if (++cache_writes_ % 10 == 0) {
+    if (prune_lru && (++cache_writes_ % 10 == 0)) {
         prune_cache_lru();
     }
 }
@@ -636,7 +743,7 @@ void TtsEngine::prune_cache_lru() {
     }
     closedir(d);
 
-    constexpr uint64_t MAX_CACHE_BYTES = 20ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t MAX_CACHE_BYTES = 64ULL * 1024ULL * 1024ULL; /* 64 MB ADPCM ~= 90 min! */
     if (total <= MAX_CACHE_BYTES) return;
 
     std::sort(files.begin(), files.end(), [](const Entry &a, const Entry &b) {
@@ -652,11 +759,16 @@ void TtsEngine::prune_cache_lru() {
 bool TtsEngine::init(const std::string &voice_dir,
                      const std::string &bundled_tts_dir,
                      const std::string &pron_dict_path,
-                     const std::string &cache_dir) {
-    pron_path_ = pron_dict_path;
-    cache_dir_ = cache_dir;
+                     const std::string &cache_dir,
+                     const std::string &audiobooks_dir) {
+    pron_path_      = pron_dict_path;
+    cache_dir_      = cache_dir;
+    audiobooks_dir_ = audiobooks_dir;
     if (!cache_dir_.empty()) {
         ensure_dir_exists(cache_dir_);
+    }
+    if (!audiobooks_dir_.empty()) {
+        ensure_dir_exists(audiobooks_dir_);
     }
 
     /* 1. Try Unified Dual-Core Neural Backend: Kokoro Nano (8 US/UK voices) + Micro-Voca */
@@ -738,6 +850,7 @@ bool TtsEngine::init(const std::string &voice_dir,
 }
 
 void TtsEngine::shutdown() {
+    stop_bake();
     stop();
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1015,6 +1128,260 @@ int TtsEngine::estimated_remaining_sec() const {
     return (int)(chars / std::max(5.0f, chars_per_sec));
 }
 
+void TtsEngine::set_active_book_id(const std::string &book_id) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    active_book_id_ = book_id;
+}
+
+void TtsEngine::build_chapter_chunks(const Chapter &chapter,
+                                     int chapter_idx,
+                                     std::vector<SpeechChunk> &out_chunks) const {
+    out_chunks = parser_.parse_chapter(chapter, chapter_idx);
+    apply_fast_start_split(out_chunks, 0);
+}
+
+bool TtsEngine::audition_word(const std::string &word, int voice_idx, int speed_pct) {
+    if (word.empty()) return false;
+    stop_bake();
+    stop();
+
+    SpeechChunk c;
+    c.chapter_idx    = -1;
+    c.text_offset    = 0;
+    c.text_length    = (uint16_t)std::min<size_t>(word.size(), 65535);
+    c.text           = word + ".";
+    c.boundary       = BoundaryType::SENTENCE_END;
+    c.pause_after_ms = 120;
+    WordSpanTiming wt;
+    wt.chapter_byte_offset = 0;
+    wt.byte_len            = (uint16_t)std::min<size_t>(word.size(), 65535);
+    c.words.push_back(wt);
+
+    if (audio_dev_ != 0) SDL_LockAudioDevice(audio_dev_);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        chapter_chunks_.clear();
+        chapter_chunks_.push_back(std::move(c));
+        ready_q_.clear();
+        has_last_completed_ = false;
+        last_completed_chunk_.pcm.clear();
+        next_synth_idx_     = 0;
+        voice_idx_          = std::max(0, std::min(voice_count() - 1, voice_idx));
+        speed_pct_          = std::max(75, std::min(200, speed_pct));
+        sleep_mode_min_     = 0;
+        sleep_deadline_ms_  = 0;
+        fade_out_gain_      = 1.0f;
+        bypass_cache_once_  = true;
+        cur_hl_             = ActiveSpeechHighlight();
+        cur_hl_.active      = false;
+        chapter_finished_.store(false);
+        state_buffering_.store(true);
+        state_playing_.store(true);
+        state_paused_.store(false);
+    }
+    if (audio_dev_ != 0) {
+        SDL_UnlockAudioDevice(audio_dev_);
+        SDL_PauseAudioDevice(audio_dev_, 0);
+    }
+    cv_.notify_all();
+    return true;
+}
+
+bool TtsEngine::start_bake(const std::string &book_id,
+                           const std::vector<SpeechChunk> &chunks,
+                           const std::vector<int> &chunk_chapters,
+                           int total_chapters,
+                           int voice_idx,
+                           int speed_pct) {
+    if (book_id.empty() || chunks.empty() || audiobooks_dir_.empty()) return false;
+    stop();
+    ensure_dir_exists(audiobooks_dir_);
+    ensure_dir_exists(audiobooks_dir_ + "/" + book_id);
+
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        bake_book_id_        = book_id;
+        bake_chunks_         = chunks;
+        bake_chunk_chapters_ = chunk_chapters;
+        bake_next_idx_       = 0;
+        bake_voice_idx_      = std::max(0, std::min(voice_count() - 1, voice_idx));
+        bake_speed_pct_      = std::max(75, std::min(200, speed_pct));
+        bake_start_ms_       = SDL_GetTicks();
+        bake_synth_ms_sum_   = 0;
+        bake_synth_count_    = 0;
+        bake_status_         = BakeStatus();
+        bake_status_.active         = true;
+        bake_status_.finished       = false;
+        bake_status_.total_chunks   = (int)chunks.size();
+        bake_status_.total_chapters = total_chapters;
+        bake_status_.cur_chapter    = chunk_chapters.empty() ? 0 : chunk_chapters[0];
+        state_baking_.store(true);
+    }
+    cv_.notify_all();
+    return true;
+}
+
+void TtsEngine::stop_bake() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    state_baking_.store(false);
+    bake_status_.active = false;
+    bake_chunks_.clear();
+    bake_chunk_chapters_.clear();
+    bake_next_idx_ = 0;
+}
+
+BakeStatus TtsEngine::get_bake_status() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    BakeStatus s = bake_status_;
+    if (s.active) s.elapsed_ms = SDL_GetTicks() - bake_start_ms_;
+    return s;
+}
+
+int TtsEngine::count_baked_files(const std::string &book_id, uint64_t *bytes_out) const {
+    if (bytes_out) *bytes_out = 0;
+    if (audiobooks_dir_.empty() || book_id.empty()) return 0;
+    std::string dir = audiobooks_dir_ + "/" + book_id;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return 0;
+    int cnt = 0;
+    uint64_t bytes = 0;
+    while (struct dirent *ent = readdir(d)) {
+        if (ent->d_name[0] == '.') continue;
+        std::string p = dir + "/" + ent->d_name;
+        struct stat st{};
+        if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            cnt++;
+            bytes += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+    if (bytes_out) *bytes_out = bytes;
+    return cnt;
+}
+
+int TtsEngine::delete_baked_book(const std::string &book_id) {
+    stop_bake();
+    if (audiobooks_dir_.empty() || book_id.empty()) return 0;
+    std::string dir = audiobooks_dir_ + "/" + book_id;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return 0;
+    int removed = 0;
+    while (struct dirent *ent = readdir(d)) {
+        if (ent->d_name[0] == '.') continue;
+        std::string p = dir + "/" + ent->d_name;
+        if (unlink(p.c_str()) == 0) removed++;
+    }
+    closedir(d);
+    rmdir(dir.c_str());
+    return removed;
+}
+
+void TtsEngine::scan_unknown_words(const Book &book,
+                                   int voice_idx,
+                                   std::vector<UnknownWordEntry> &out) const {
+    out.clear();
+    nano::NanoG2P local_g2p;
+    const nano::NanoTtsEngine *eng_ptr = nullptr;
+    char accent = (voice_idx == 1 || voice_idx == 5 || voice_idx == 6 || voice_idx == 7) ? 'b' : 'a';
+
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (backend_ && backend_->kind() == TtsBackendKind::HYBRID_DUALCORE) {
+            auto *hb = static_cast<HybridNeuralBackend *>(backend_);
+            if (hb->nano_engine().is_loaded()) {
+                eng_ptr = &hb->nano_engine();
+            } else if (!hb->nano_lex_us().empty()) {
+                local_g2p.load(hb->nano_lex_us(), hb->nano_lex_gb());
+                if (!hb->pron_path().empty()) local_g2p.load_pronunciation_overrides(hb->pron_path());
+            }
+        }
+    }
+    if (!eng_ptr && !local_g2p.is_loaded()) return;
+
+    struct Stat { std::string display; int count = 0; int cap_count = 0; };
+    std::unordered_map<std::string, Stat> counts;
+    counts.reserve(4096);
+
+    for (const auto &ch : book.chapters) {
+        if (!ch.loaded) continue;
+        for (const auto &p : ch.paragraphs) {
+            const std::string &s = p.text;
+            size_t i = 0, n = s.size();
+            while (i < n) {
+                while (i < n && !std::isalpha((unsigned char)s[i])) i++;
+                size_t st = i;
+                while (i < n) {
+                    unsigned char c = (unsigned char)s[i];
+                    if (std::isalpha(c)) { i++; continue; }
+                    if ((c == '\'' || c == '-') && i + 1 < n && std::isalpha((unsigned char)s[i + 1])) {
+                        i++;
+                        continue;
+                    }
+                    /* UTF-8 right single curly quote E2 80 99 inside word (e.g. F’lar) */
+                    if (c == 0xE2 && i + 3 < n && (unsigned char)s[i + 1] == 0x80 &&
+                        (unsigned char)s[i + 2] == 0x99 && std::isalpha((unsigned char)s[i + 3])) {
+                        i += 3;
+                        continue;
+                    }
+                    break;
+                }
+                if (i > st + 1) {
+                    std::string raw = s.substr(st, i - st);
+                    /* Normalize curly apostrophe to ASCII ' */
+                    std::string clean;
+                    clean.reserve(raw.size());
+                    for (size_t k = 0; k < raw.size(); k++) {
+                        if ((unsigned char)raw[k] == 0xE2 && k + 2 < raw.size() &&
+                            (unsigned char)raw[k + 1] == 0x80 && (unsigned char)raw[k + 2] == 0x99) {
+                            clean.push_back('\'');
+                            k += 2;
+                        } else {
+                            clean.push_back(raw[k]);
+                        }
+                    }
+                    /* Strip possessive 's for base-name grouping */
+                    if (clean.size() > 3 && clean.substr(clean.size() - 2) == "'s") {
+                        clean.resize(clean.size() - 2);
+                    }
+                    if (clean.size() < 2) continue;
+                    std::string low;
+                    low.reserve(clean.size());
+                    for (unsigned char c : clean) low.push_back((char)std::tolower(c));
+                    auto &entry = counts[low];
+                    if (entry.display.empty()) entry.display = clean;
+                    if (std::isupper((unsigned char)clean[0])) {
+                        entry.cap_count++;
+                        if (std::islower((unsigned char)entry.display[0])) entry.display = clean;
+                    }
+                    entry.count++;
+                }
+            }
+        }
+    }
+
+    for (const auto &kv : counts) {
+        const std::string &w = kv.second.display;
+        std::string ov = eng_ptr ? eng_ptr->get_custom_override(w) : local_g2p.get_custom_override(w);
+        bool known = eng_ptr ? eng_ptr->is_in_lexicon(w, accent) : local_g2p.is_in_lexicon(w, accent);
+        if (!known || !ov.empty()) {
+            UnknownWordEntry u;
+            u.word            = w;
+            u.count           = kv.second.count;
+            u.is_proper       = (kv.second.cap_count * 2 >= kv.second.count);
+            u.custom_override = ov;
+            out.push_back(std::move(u));
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const UnknownWordEntry &a, const UnknownWordEntry &b) {
+        int sa = a.count * (a.is_proper ? 3 : 1) + (a.custom_override.empty() ? 0 : 10000);
+        int sb = b.count * (b.is_proper ? 3 : 1) + (b.custom_override.empty() ? 0 : 10000);
+        if (sa != sb) return sa > sb;
+        return a.word < b.word;
+    });
+    if (out.size() > 80) out.resize(80);
+}
+
 void TtsEngine::worker_loop() {
     /* Run synthesis at nice +10 so UI page turns & nice -20 SDL audio stay 100% responsive */
     setpriority(PRIO_PROCESS, 0, 10);
@@ -1024,7 +1391,9 @@ void TtsEngine::worker_loop() {
         size_t job_idx = 0;
         int vidx = 0;
         int spct = 100;
-        bool is_prebuf = false;
+        int job_mode = 0; /* 0 = live, 1 = prebuf, 2 = permanent bake */
+        std::string book_id;
+        bool bypass_cache = false;
 
         {
             std::unique_lock<std::mutex> lk(mtx_);
@@ -1032,10 +1401,13 @@ void TtsEngine::worker_loop() {
                 if (quit_worker_) return true;
                 if (state_playing_.load() &&
                     next_synth_idx_ < chapter_chunks_.size() &&
-                    ready_q_.size() < 6) { /* Keep 6 sentences (~25 s) buffered ahead! */
+                    ready_q_.size() < 6) {
                     return true;
                 }
-                if (!state_playing_.load() && idle_prebuf_enabled_.load() && !prebuf_q_.empty()) {
+                if (!state_playing_.load() && state_baking_.load() && bake_next_idx_ < bake_chunks_.size()) {
+                    return true;
+                }
+                if (!state_playing_.load() && !state_baking_.load() && idle_prebuf_enabled_.load() && !prebuf_q_.empty()) {
                     return true;
                 }
                 return false;
@@ -1043,25 +1415,93 @@ void TtsEngine::worker_loop() {
             if (quit_worker_) break;
 
             if (state_playing_.load() && next_synth_idx_ < chapter_chunks_.size() && ready_q_.size() < 6) {
-                job_idx   = next_synth_idx_++;
-                job       = chapter_chunks_[job_idx];
-                vidx      = voice_idx_;
-                spct      = speed_pct_;
-                is_prebuf = false;
+                job_idx      = next_synth_idx_++;
+                job          = chapter_chunks_[job_idx];
+                vidx         = voice_idx_;
+                spct         = speed_pct_;
+                book_id      = active_book_id_;
+                bypass_cache = bypass_cache_once_;
+                bypass_cache_once_ = false;
+                job_mode     = 0;
+            } else if (!state_playing_.load() && state_baking_.load() && bake_next_idx_ < bake_chunks_.size()) {
+                job_idx      = bake_next_idx_++;
+                job          = bake_chunks_[job_idx];
+                vidx         = bake_voice_idx_;
+                spct         = bake_speed_pct_;
+                book_id      = bake_book_id_;
+                if (job_idx < bake_chunk_chapters_.size()) {
+                    bake_status_.cur_chapter = bake_chunk_chapters_[job_idx];
+                }
+                job_mode     = 2;
             } else if (!prebuf_q_.empty()) {
-                job       = std::move(prebuf_q_.front());
+                job          = std::move(prebuf_q_.front());
                 prebuf_q_.pop_front();
-                vidx      = prebuf_voice_idx_;
-                spct      = prebuf_speed_pct_;
-                is_prebuf = true;
+                vidx         = prebuf_voice_idx_;
+                spct         = prebuf_speed_pct_;
+                book_id      = active_book_id_;
+                job_mode     = 1;
             } else {
                 continue;
             }
         }
 
+        if (job_mode == 2) {
+            /* Permanent Chapter / Book Baker: skip any already-baked file at 0.00s! */
+            std::string bpath = baked_path_for(book_id, job.text, vidx, spct);
+            struct stat st{};
+            bool already = (!bpath.empty() && stat(bpath.c_str(), &st) == 0 && st.st_size > 20);
+            if (!already && backend_) {
+                uint32_t st0 = SDL_GetTicks();
+                std::vector<int16_t> pcm;
+                float speed = (float)spct / 100.0f;
+                bool ok = backend_->synthesize(job, vidx, speed, pcm) && !pcm.empty();
+                uint32_t st1 = SDL_GetTicks();
+                if (ok) {
+                    int src_sr = backend_->last_sample_rate();
+                    if (sample_rate_ != src_sr && src_sr > 0) {
+                        double ratio = (double)src_sr / (double)sample_rate_;
+                        size_t out_n = (size_t)((double)pcm.size() / ratio);
+                        std::vector<int16_t> res(out_n);
+                        for (size_t i = 0; i < out_n; i++) {
+                            double src_pos = i * ratio;
+                            size_t i0 = (size_t)src_pos;
+                            size_t i1 = std::min(i0 + 1, pcm.size() - 1);
+                            double frac = src_pos - (double)i0;
+                            res[i] = (int16_t)((1.0 - frac) * pcm[i0] + frac * pcm[i1]);
+                        }
+                        pcm.swap(res);
+                    }
+                    save_to_cache(bpath, job, pcm, false);
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    bake_synth_ms_sum_ += (uint64_t)(st1 - st0);
+                    bake_synth_count_++;
+                    bake_status_.avg_ms_synth = (uint32_t)(bake_synth_ms_sum_ / (uint64_t)bake_synth_count_);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (state_baking_.load()) {
+                    bake_status_.done_chunks++;
+                    if (already) bake_status_.skipped_cached++;
+                    if (bake_status_.done_chunks >= bake_status_.total_chunks) {
+                        bake_status_.active   = false;
+                        bake_status_.finished = true;
+                        bake_status_.elapsed_ms = SDL_GetTicks() - bake_start_ms_;
+                        state_baking_.store(false);
+                    }
+                }
+            }
+            continue;
+        }
+
+        std::string bpath = baked_path_for(book_id, job.text, vidx, spct);
         std::string cpath = cache_path_for(job.text, vidx, spct);
         std::vector<int16_t> pcm;
-        bool from_cache = load_from_cache(cpath, job, pcm);
+        bool from_cache = false;
+        if (!bypass_cache) {
+            if (!bpath.empty()) from_cache = load_from_cache(bpath, job, pcm);
+            if (!from_cache)    from_cache = load_from_cache(cpath, job, pcm);
+        }
         bool ok = from_cache;
 
         if (!ok && backend_) {
@@ -1084,9 +1524,9 @@ void TtsEngine::worker_loop() {
                     }
                     pcm.swap(res);
                 }
-                save_to_cache(cpath, job, pcm);
+                if (!bypass_cache) save_to_cache(cpath, job, pcm, true);
                 std::fprintf(stderr, "TTS %s chunk %zu: %.2fs audio in %.2fs\n",
-                             is_prebuf ? "prebuf" : "live", job_idx,
+                             job_mode == 1 ? "prebuf" : "live", job_idx,
                              (double)pcm.size() / (double)std::max(1, sample_rate_),
                              (double)(st1 - st0) / 1000.0);
             }
@@ -1094,7 +1534,7 @@ void TtsEngine::worker_loop() {
             std::fprintf(stderr, "TTS cache HIT chunk %zu (0.00s)\n", job_idx);
         }
 
-        if (ok && !is_prebuf) {
+        if (ok && job_mode == 0) {
             if (audio_dev_ != 0) SDL_LockAudioDevice(audio_dev_);
             {
                 std::lock_guard<std::mutex> lk(mtx_);

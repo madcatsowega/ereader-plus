@@ -145,6 +145,8 @@ enum class OverlayMode {
     HIGHLIGHT_PICK,
     HIGHLIGHTS,
     SEARCH_RESULTS,
+    OOV_SCANNER,
+    BAKE_PROGRESS,
     OSK
 };
 
@@ -255,6 +257,17 @@ struct App {
     /* Pocket Audiobook Mode (backlight=0 + Key-Lock!) */
     bool     screen_off_audio       = false;
     uint32_t pocket_unlock_armed_ms = 0;
+
+    /* Book OOV Name Scanner state */
+    std::vector<UnknownWordEntry> oov_words;
+    int oov_sel    = 0;
+    int oov_scroll = 0;
+
+    /* Pre-Bake Progress Overlay + Auto-Dim state */
+    std::string bake_label;
+    bool     bake_screen_dimmed  = false;
+    uint32_t bake_dim_due_ms     = 0;
+    uint32_t bake_last_draw_ms   = 0;
 
     /* Page transition animation */
     bool     anim_active = false;
@@ -584,6 +597,7 @@ struct App {
         search_hl_ch = -1;
         search_hl_len = 0;
         menu_scroll = 0;
+        tts.set_active_book_id(book.id);
         repaginate_preserve_offset(e.last_offset);
         screen = ScreenMode::READER;
         overlay = OverlayMode::NONE;
@@ -1182,6 +1196,8 @@ struct App {
         else if (overlay == OverlayMode::HIGHLIGHT_PICK) render_highlight_picker_bar(frosted);
         else if (overlay == OverlayMode::HIGHLIGHTS)     render_highlights(frosted);
         else if (overlay == OverlayMode::SEARCH_RESULTS) render_search_results(frosted);
+        else if (overlay == OverlayMode::OOV_SCANNER)    render_oov_scanner(frosted);
+        else if (overlay == OverlayMode::BAKE_PROGRESS)  render_bake_progress(frosted);
         else if (overlay == OverlayMode::OSK)            render_osk(frosted);
     }
 
@@ -1311,6 +1327,10 @@ struct App {
             "Search in Book",
             "Highlight Passage",
             "Browse Highlights",
+            "Scan Unfamiliar Names",
+            "Pre-Bake Current Chapter",
+            "Pre-Bake Whole Book",
+            "Delete Baked Audio",
             "Table of Contents",
             "Page Flip Scrubber",
             "Bookmarks",
@@ -1463,6 +1483,111 @@ struct App {
         fonts.draw_text(gfx, mx + sx(12), my + mh - sy(17),
                         "A: Jump to Page   X: New Search   B: Close",
                         9, pal.text_muted, STYLE_REGULAR, 235, true, mw - sx(24));
+    }
+
+    void render_oov_scanner(FrostedRegion &fr) {
+        const auto &pal = get_theme_palette(cfg.theme);
+        const int W = gfx.width();
+        const int H = gfx.height();
+        int mx = sx(10), my = sy(12), mw = W - sx(20), mh = H - sy(24);
+        setup_frosted_box(fr, mx, my, mw, mh, pal);
+
+        char hdr[128];
+        std::snprintf(hdr, sizeof(hdr), "Unfamiliar Names (%zu found)", oov_words.size());
+        fonts.draw_text(gfx, mx + sx(12), my + sy(9), hdr, 12, pal.text, STYLE_BOLD, 255, true, mw - sx(24));
+        gfx.draw_hline(mx + sx(8), my + sy(28), mw - sx(16), pal.border, 150);
+
+        int body_y = my + sy(33);
+        int body_h = mh - sy(56);
+        if (oov_words.empty()) {
+            fonts.draw_text(gfx, mx + sx(14), body_y + sy(18),
+                            "All words in this book are already in Kokoro's lexicon!",
+                            11, pal.text_muted, STYLE_REGULAR, 235, true, mw - sx(28));
+        } else {
+            int row_h = sy(24);
+            int vis = std::max(1, body_h / row_h);
+            if (oov_sel < oov_scroll) oov_scroll = oov_sel;
+            if (oov_sel >= oov_scroll + vis) oov_scroll = oov_sel - vis + 1;
+            for (int i = 0; i < vis && (oov_scroll + i) < (int)oov_words.size(); i++) {
+                int idx = oov_scroll + i;
+                const auto &u = oov_words[idx];
+                int ry = body_y + i * row_h;
+                bool sel = (idx == oov_sel);
+                if (sel) gfx.fill_rounded_rect(mx + sx(6), ry, mw - sx(12), row_h - 2, 6, pal.accent, 230);
+
+                char left[96];
+                std::snprintf(left, sizeof(left), "%s (%dx)", u.word.c_str(), u.count);
+                fonts.draw_text(gfx, mx + sx(12), ry + sy(4), left, 11,
+                                sel ? ColorRGB{255,255,255} : pal.text,
+                                sel ? STYLE_BOLD : STYLE_REGULAR, 255, true, mw / 2);
+
+                std::string right = u.custom_override.empty()
+                                    ? (u.is_proper ? "[auto]" : "[oov]")
+                                    : ("-> " + u.custom_override);
+                int rw = fonts.measure_text(right, 10, STYLE_BOLD, true);
+                ColorRGB rc = sel ? ColorRGB{240,248,255} : (u.custom_override.empty() ? pal.text_muted : pal.accent);
+                fonts.draw_text(gfx, mx + mw - sx(12) - std::min(rw, mw / 2 - sx(16)), ry + sy(5),
+                                right, 10, rc, STYLE_BOLD, 240, true, mw / 2 - sx(16));
+            }
+        }
+        gfx.draw_hline(mx + sx(8), my + mh - sy(22), mw - sx(16), pal.border, 140);
+        fonts.draw_text(gfx, mx + sx(12), my + mh - sy(17),
+                        "Y:Hear  A:Pronounce  X:Export SD  B:Close",
+                        9, pal.text_muted, STYLE_REGULAR, 235, true, mw - sx(24));
+    }
+
+    void render_bake_progress(FrostedRegion &fr) {
+        const auto &pal = get_theme_palette(cfg.theme);
+        const int W = gfx.width();
+        const int H = gfx.height();
+        int mw = std::min(W - sx(20), sx(340));
+        int mh = sy(156);
+        int mx = (W - mw) / 2;
+        int my = (H - mh) / 2;
+        setup_frosted_box(fr, mx, my, mw, mh, pal);
+
+        BakeStatus bs = tts.get_bake_status();
+        fonts.draw_text(gfx, mx + sx(14), my + sy(10), bake_label, 12, pal.text, STYLE_BOLD, 255, true, mw - sx(28));
+        char sub[128];
+        std::snprintf(sub, sizeof(sub), "%s • %d%% Speed (4:1 ADPCM)",
+                      TtsEngine::voice_name(cfg.tts_voice_idx), cfg.tts_speed_pct);
+        fonts.draw_text(gfx, mx + sx(14), my + sy(28), sub, 10, pal.accent, STYLE_BOLD, 240, true, mw - sx(28));
+        gfx.draw_hline(mx + sx(10), my + sy(45), mw - sx(20), pal.border, 150);
+
+        float pct = (bs.total_chunks > 0) ? (100.0f * (float)bs.done_chunks / (float)bs.total_chunks) : 0.0f;
+        int bx = mx + sx(14), by = my + sy(56), bw = mw - sx(28), bh = std::max(6, sy(10));
+        gfx.fill_rounded_rect(bx, by, bw, bh, 4, pal.border, 180);
+        int fw = (int)((bw * std::min(100.0f, pct)) / 100.0f);
+        if (fw > 0) gfx.fill_rounded_rect(bx, by, std::max(6, fw), bh, 4, pal.accent, 255);
+
+        char l1[128], l2[128];
+        if (bs.finished) {
+            std::snprintf(l1, sizeof(l1), "Complete! %d/%d sentences (%d already cached)",
+                          bs.done_chunks, bs.total_chunks, bs.skipped_cached);
+            std::snprintf(l2, sizeof(l2), "Saved to SD audiobooks/ — plays at <2%% CPU!");
+        } else {
+            std::snprintf(l1, sizeof(l1), "Ch %d/%d • %d/%d sentences (%.0f%%) • %d skipped",
+                          bs.cur_chapter + 1, std::max(1, bs.total_chapters),
+                          bs.done_chunks, bs.total_chunks, pct, bs.skipped_cached);
+            int rem_chunks = std::max(0, bs.total_chunks - bs.done_chunks);
+            uint32_t est_ms = (bs.avg_ms_synth > 0) ? (uint32_t)((uint64_t)rem_chunks * bs.avg_ms_synth) : 0;
+            uint32_t el_s = bs.elapsed_ms / 1000U;
+            if (est_ms > 0) {
+                uint32_t eta_s = est_ms / 1000U;
+                std::snprintf(l2, sizeof(l2), "Elapsed %um %02us • ETA ~%uh %02um (auto-dims in 10s)",
+                              el_s / 60U, el_s % 60U, eta_s / 3600U, (eta_s % 3600U) / 60U);
+            } else {
+                std::snprintf(l2, sizeof(l2), "Elapsed %um %02us • Baking with 330 MHz AUX...",
+                              el_s / 60U, el_s % 60U);
+            }
+        }
+        fonts.draw_text(gfx, mx + sx(14), my + sy(76), l1, 10, pal.text, STYLE_REGULAR, 245, true, mw - sx(28));
+        fonts.draw_text(gfx, mx + sx(14), my + sy(96), l2, 10, pal.text_muted, STYLE_REGULAR, 235, true, mw - sx(28));
+
+        gfx.draw_hline(mx + sx(10), my + mh - sy(26), mw - sx(20), pal.border, 140);
+        fonts.draw_text(gfx, mx + sx(14), my + mh - sy(20),
+                        bs.finished ? "Press A or B to close" : "B: Stop (resumable!) • Any key: Wake screen",
+                        9, pal.text_muted, STYLE_REGULAR, 235, true, mw - sx(28));
     }
 
     static const char *osk_row_keys(int r) {
@@ -1804,7 +1929,12 @@ struct App {
                 if (lib.upsert_pronunciation(osk_target_word, val)) {
                     ensure_tts_initialized(true);
                     int n = tts.reload_pronunciations();
-                    show_toast("Pronunciation saved (" + std::to_string(n) + " rules)", 1800);
+                    for (auto &u : oov_words) {
+                        if (to_lower_copy(u.word) == to_lower_copy(osk_target_word)) {
+                            u.custom_override = val;
+                        }
+                    }
+                    show_toast("Pronunciation saved (" + std::to_string(n) + " rules) — Y to hear!", 2000);
                 } else {
                     show_toast("Could not save pronunciation", 1500);
                 }
@@ -2033,9 +2163,32 @@ struct App {
             return;
         }
 
+        /* Pre-Bake Progress Overlay (auto-dims after 10s for safe overnight charging!) */
+        if (overlay == OverlayMode::BAKE_PROGRESS) {
+            if (bake_screen_dimmed) {
+                bake_screen_dimmed = false;
+                Gfx::set_backlight(cfg.brightness_pct);
+                bake_dim_due_ms = SDL_GetTicks() + 10000U;
+                dirty = true;
+                return;
+            }
+            bake_dim_due_ms = SDL_GetTicks() + 10000U;
+            BakeStatus bs = tts.get_bake_status();
+            if (a == Act::B || (bs.finished && a == Act::A)) {
+                if (tts.is_baking()) {
+                    tts.stop_bake();
+                    show_toast("Pre-bake paused (progress saved!)", 1600);
+                }
+                bake_dim_due_ms = 0;
+                overlay = OverlayMode::NONE;
+                dirty = true;
+            }
+            return;
+        }
+
         /* Reader Overlays */
         if (overlay == OverlayMode::BOOK_MENU) {
-            const int n = 12;
+            const int n = 16;
             if (a == Act::UP)   { menu_sel = (menu_sel + n - 1) % n; dirty = true; return; }
             if (a == Act::DOWN) { menu_sel = (menu_sel + 1) % n; dirty = true; return; }
             if (a == Act::B || a == Act::START) { overlay = OverlayMode::NONE; dirty = true; return; }
@@ -2061,17 +2214,73 @@ struct App {
                         rebuild_highlights_view();
                         overlay = OverlayMode::HIGHLIGHTS;
                         break;
-                    case 3: toc_sel = cur_chapter; overlay = OverlayMode::TOC; break;
+                    case 3: {
+                        ensure_tts_initialized();
+                        show_toast("Scanning book names...", 1000);
+                        for (int ci = 0; ci < (int)book.chapters.size(); ci++) ensure_chapter_loaded(book, ci);
+                        tts.scan_unknown_words(book, cfg.tts_voice_idx, oov_words);
+                        oov_sel = 0;
+                        oov_scroll = 0;
+                        overlay = OverlayMode::OOV_SCANNER;
+                        break;
+                    }
                     case 4:
+                    case 5: {
+                        bool whole_book = (menu_sel == 5);
+                        ensure_tts_initialized();
+                        tts.set_active_book_id(book.id);
+                        std::vector<SpeechChunk> all_chunks;
+                        std::vector<int> chunk_chs;
+                        int c0 = whole_book ? 0 : cur_chapter;
+                        int c1 = whole_book ? ((int)book.chapters.size() - 1) : cur_chapter;
+                        for (int ci = c0; ci <= c1; ci++) {
+                            ensure_chapter_loaded(book, ci);
+                            std::vector<SpeechChunk> ch_chunks;
+                            tts.build_chapter_chunks(book.chapters[ci], ci, ch_chunks);
+                            for (auto &sc : ch_chunks) {
+                                all_chunks.push_back(std::move(sc));
+                                chunk_chs.push_back(ci);
+                            }
+                        }
+                        if (all_chunks.empty()) {
+                            show_toast("No readable text to bake");
+                        } else if (tts.start_bake(book.id, all_chunks, chunk_chs, (int)book.chapters.size(),
+                                                  cfg.tts_voice_idx, cfg.tts_speed_pct)) {
+                            bake_label = whole_book ? ("Baking Book: " + book.title)
+                                                    : ("Baking Ch " + std::to_string(cur_chapter + 1) + ": " + book.chapters[cur_chapter].title);
+                            bake_screen_dimmed = false;
+                            bake_dim_due_ms = SDL_GetTicks() + 10000U;
+                            bake_last_draw_ms = 0;
+                            overlay = OverlayMode::BAKE_PROGRESS;
+                        }
+                        break;
+                    }
+                    case 6: {
+                        ensure_tts_initialized(true);
+                        uint64_t bytes = 0;
+                        int cnt = tts.count_baked_files(book.id, &bytes);
+                        if (cnt == 0) {
+                            show_toast("No baked audio saved for this book");
+                        } else {
+                            int del = tts.delete_baked_book(book.id);
+                            char msg[96];
+                            std::snprintf(msg, sizeof(msg), "Deleted %d baked clips (%.1f MB freed)",
+                                          del, (double)bytes / 1048576.0);
+                            show_toast(msg, 2000);
+                        }
+                        break;
+                    }
+                    case 7: toc_sel = cur_chapter; overlay = OverlayMode::TOC; break;
+                    case 8:
                         has_return_crumb = true;
                         crumb_chapter = cur_chapter;
                         crumb_offset  = current_offset();
                         overlay = OverlayMode::SCRUBBER;
                         break;
-                    case 5: bm_sel = 0; overlay = OverlayMode::BOOKMARKS; break;
-                    case 6: toggle_bookmark(); break;
-                    case 7: dict_word_idx = 0; overlay = OverlayMode::DICTIONARY; break;
-                    case 8: {
+                    case 9: bm_sel = 0; overlay = OverlayMode::BOOKMARKS; break;
+                    case 10: toggle_bookmark(); break;
+                    case 11: dict_word_idx = 0; overlay = OverlayMode::DICTIONARY; break;
+                    case 12: {
                         const auto &pg = pages[cur_page];
                         if (!pg.footnote_ids.empty()) {
                             auto it = book.footnotes.find(pg.footnote_ids[0]);
@@ -2083,17 +2292,61 @@ struct App {
                         }
                         break;
                     }
-                    case 9: enter_pocket_audiobook_mode(); break;
-                    case 10:
+                    case 13: enter_pocket_audiobook_mode(); break;
+                    case 14:
                         tts.stop();
                         persist_active_book();
                         screen = ScreenMode::LIBRARY;
                         lib.scan_library(library);
                         rebuild_library_filter();
                         break;
-                    case 11: running = false; break;
+                    case 15: running = false; break;
                 }
                 dirty = true;
+            }
+            return;
+        }
+
+        if (overlay == OverlayMode::OOV_SCANNER) {
+            int n = (int)oov_words.size();
+            if (a == Act::UP && n > 0)   { oov_sel = (oov_sel + n - 1) % n; dirty = true; return; }
+            if (a == Act::DOWN && n > 0) { oov_sel = (oov_sel + 1) % n; dirty = true; return; }
+            if (a == Act::Y && n > 0) {
+                ensure_tts_initialized();
+                const auto &u = oov_words[oov_sel];
+                tts.audition_word(u.word, cfg.tts_voice_idx, cfg.tts_speed_pct);
+                show_toast("Auditioning: " + u.word, 1200);
+                return;
+            }
+            if (a == Act::A && n > 0) {
+                const auto &u = oov_words[oov_sel];
+                open_osk(OskPurpose::PRON_OVERRIDE, "Pronounce '" + u.word + "' as:",
+                         u.custom_override, OverlayMode::OOV_SCANNER, u.word);
+                return;
+            }
+            if (a == Act::X && n > 0) {
+                std::string path = lib.data_dir() + "/" + book.id + "_oov.txt";
+                FILE *fp = std::fopen(path.c_str(), "w");
+                if (fp) {
+                    std::fprintf(fp, "# Unfamiliar words in %s (edit values & paste into pronunciations.txt)\n",
+                                 book.title.c_str());
+                    for (const auto &u : oov_words) {
+                        if (!u.custom_override.empty()) {
+                            std::fprintf(fp, "%s = %s  # (%dx)\n", u.word.c_str(), u.custom_override.c_str(), u.count);
+                        } else {
+                            std::fprintf(fp, "# %s =   # (%dx)\n", u.word.c_str(), u.count);
+                        }
+                    }
+                    std::fclose(fp);
+                    show_toast("Exported " + std::to_string(n) + " names to SD!", 1800);
+                }
+                return;
+            }
+            if (a == Act::B || a == Act::START) {
+                tts.stop();
+                overlay = OverlayMode::NONE;
+                dirty = true;
+                return;
             }
             return;
         }
@@ -2388,7 +2641,9 @@ struct App {
             render_toast();
             gfx.present(fr.active ? &fr : nullptr, 1.0f, 0);
         }
-        tts.init(lib.voice_dir(), assets_dir + "/tts", lib.pron_path(), lib.data_dir() + "/tts_cache");
+        tts.init(lib.voice_dir(), assets_dir + "/tts", lib.pron_path(),
+                 lib.data_dir() + "/tts_cache", lib.data_dir() + "/audiobooks");
+        if (!book.id.empty()) tts.set_active_book_id(book.id);
         tts.set_idle_prebuffer(cfg.tts_idle_prebuffer);
         tts_initialized = true;
     }
@@ -2435,8 +2690,9 @@ struct App {
 
         while (running) {
             SDL_Event ev;
-            bool active_loop = anim_active || tts.is_playing() || !toast_msg.empty() ||
-                               (prebuf_due_ms != 0) || (pocket_unlock_armed_ms != 0);
+            bool active_loop = anim_active || tts.is_playing() || tts.is_baking() ||
+                               (overlay == OverlayMode::BAKE_PROGRESS) ||
+                               !toast_msg.empty() || (prebuf_due_ms != 0) || (pocket_unlock_armed_ms != 0);
             uint32_t wait_ms = anim_active ? 16U : 60U;
             bool got_ev = active_loop ? (SDL_WaitEventTimeout(&ev, wait_ms) != 0) : (SDL_WaitEvent(&ev) != 0);
 
@@ -2497,7 +2753,24 @@ struct App {
                 dirty = true;
             }
 
-            if (dirty && (!screen_off_audio || pocket_unlock_armed_ms != 0)) {
+            if (overlay == OverlayMode::BAKE_PROGRESS) {
+                BakeStatus bs = tts.get_bake_status();
+                if (bs.active && !bake_screen_dimmed && bake_dim_due_ms != 0 && now >= bake_dim_due_ms) {
+                    bake_screen_dimmed = true;
+                    Gfx::set_backlight(0);
+                }
+                if (bs.finished && bake_screen_dimmed) {
+                    bake_screen_dimmed = false;
+                    Gfx::set_backlight(cfg.brightness_pct);
+                    dirty = true;
+                }
+                if (!bake_screen_dimmed && (now - bake_last_draw_ms >= 500U)) {
+                    bake_last_draw_ms = now;
+                    dirty = true;
+                }
+            }
+
+            if (dirty && (!screen_off_audio || pocket_unlock_armed_ms != 0) && !bake_screen_dimmed) {
                 FrostedRegion fr{};
                 if (screen == ScreenMode::LIBRARY) render_library(fr);
                 else                               render_reader(fr);

@@ -6,7 +6,7 @@
 #
 
 APP       := ereader-plus
-VERSION   := 0.6.0
+VERSION   := 0.7.0
 
 SDK_DIR   ?= /home/sean/retrofw-dev/sdk-2.3
 SYSROOT   ?= $(SDK_DIR)/mipsel-RetroFW-linux-uclibc/sysroot

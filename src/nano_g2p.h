@@ -50,6 +50,10 @@ public:
     int load_pronunciation_overrides(const std::string &path);
     uint64_t pronunciation_hash() const { return pron_hash_; }
 
+    /* Fast dictionary membership check for Book OOV Name Scanner (does not run OOV fallback) */
+    bool is_in_lexicon(const std::string &word, char accent) const;
+    std::string get_custom_override(const std::string &word) const;
+
     /* Convert English text into Kokoro phoneme IDs & Penn Treebank tag IDs
      * (bounded with 0 at both ends, ready for NanoTTS TextSide).
      * accent: 'a' = American English, 'b' = British English.

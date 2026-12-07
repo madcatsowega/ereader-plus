@@ -51,6 +51,25 @@ public:
                             std::vector<int16_t> &out_pcm) = 0;
 };
 
+struct BakeStatus {
+    bool     active         = false;
+    bool     finished       = false;
+    int      done_chunks    = 0;
+    int      total_chunks   = 0;
+    int      skipped_cached = 0;
+    int      cur_chapter    = 0;
+    int      total_chapters = 0;
+    uint32_t elapsed_ms     = 0;
+    uint32_t avg_ms_synth   = 0;
+};
+
+struct UnknownWordEntry {
+    std::string word;            /* Representative casing (e.g. "Barsoom") */
+    int         count = 0;
+    bool        is_proper = false;
+    std::string custom_override; /* Non-empty if user already set a pronunciation */
+};
+
 class TtsEngine {
 public:
     TtsEngine();
@@ -59,8 +78,11 @@ public:
     bool init(const std::string &voice_dir,
               const std::string &bundled_tts_dir,
               const std::string &pron_dict_path,
-              const std::string &cache_dir = "");
+              const std::string &cache_dir = "",
+              const std::string &audiobooks_dir = "");
     void shutdown();
+
+    void set_active_book_id(const std::string &book_id);
 
     /* Quietly pre-synthesize next 2 sentences at current page into rolling disk cache while idle */
     void hint_reading_position(const Chapter &chapter,
@@ -78,6 +100,32 @@ public:
                        int voice_idx,
                        int speed_pct,
                        int sleep_minutes);
+
+    /* Audition a single word/phrase live (bypasses disk cache so pronunciation edits are heard immediately!) */
+    bool audition_word(const std::string &word, int voice_idx, int speed_pct);
+
+    /* Resumable Chapter / Whole-Book Pre-Baker into permanent audiobooks/<book_id>/ (4:1 IMA-ADPCM!) */
+    bool start_bake(const std::string &book_id,
+                    const std::vector<SpeechChunk> &chunks,
+                    const std::vector<int> &chunk_chapters,
+                    int total_chapters,
+                    int voice_idx,
+                    int speed_pct);
+    void stop_bake();
+    bool is_baking() const { return state_baking_.load(); }
+    BakeStatus get_bake_status() const;
+    int count_baked_files(const std::string &book_id, uint64_t *bytes_out = nullptr) const;
+    int delete_baked_book(const std::string &book_id);
+
+    /* Scan chapters for words absent from Kokoro's US/UK lexicons (ranked for sci-fi/fantasy names!) */
+    void scan_unknown_words(const Book &book,
+                            int voice_idx,
+                            std::vector<UnknownWordEntry> &out) const;
+
+    /* Helper: split a chapter into speech chunks using the exact active ProsodyParser rules */
+    void build_chapter_chunks(const Chapter &chapter,
+                              int chapter_idx,
+                              std::vector<SpeechChunk> &out_chunks) const;
 
     void pause();
     void resume();
@@ -122,9 +170,11 @@ private:
     };
 
     void worker_loop();
+    std::string cache_filename_for(const std::string &text, int voice_idx, int speed_pct) const;
     std::string cache_path_for(const std::string &text, int voice_idx, int speed_pct) const;
+    std::string baked_path_for(const std::string &book_id, const std::string &text, int voice_idx, int speed_pct) const;
     bool load_from_cache(const std::string &path, SpeechChunk &chunk, std::vector<int16_t> &out_pcm) const;
-    void save_to_cache(const std::string &path, const SpeechChunk &chunk, const std::vector<int16_t> &pcm);
+    void save_to_cache(const std::string &path, const SpeechChunk &chunk, const std::vector<int16_t> &pcm, bool prune_lru = true);
     void prune_cache_lru();
 
     ProsodyParser parser_;
@@ -132,6 +182,8 @@ private:
     uint32_t audio_dev_   = 0;
     int sample_rate_      = 22050;
     std::string cache_dir_;
+    std::string audiobooks_dir_;
+    std::string active_book_id_;
     std::string pron_path_;
     uint64_t pron_hash_ = 0;
     uint32_t cache_writes_ = 0;
@@ -141,6 +193,20 @@ private:
     std::deque<SpeechChunk> prebuf_q_;
     int prebuf_voice_idx_ = 0;
     int prebuf_speed_pct_ = 100;
+
+    /* Permanent Chapter / Whole-Book Pre-Baker state */
+    std::atomic<bool> state_baking_{false};
+    std::string bake_book_id_;
+    std::vector<SpeechChunk> bake_chunks_;
+    std::vector<int> bake_chunk_chapters_;
+    size_t bake_next_idx_ = 0;
+    int bake_voice_idx_ = 0;
+    int bake_speed_pct_ = 100;
+    BakeStatus bake_status_;
+    uint32_t bake_start_ms_ = 0;
+    uint64_t bake_synth_ms_sum_ = 0;
+    int bake_synth_count_ = 0;
+    bool bypass_cache_once_ = false;
 
     mutable std::mutex mtx_;
     std::condition_variable cv_;
