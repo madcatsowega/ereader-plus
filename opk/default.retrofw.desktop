@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=E-Reader+
+Comment=Modern E-Book Reader & Neural TTS
+Exec=ereader-plus
+Icon=icon
+Terminal=false
+Type=Application
+StartupNotify=true
+Categories=applications;
+X-OD-Manual=README.md

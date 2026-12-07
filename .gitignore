@@ -1,0 +1,20 @@
+# Build outputs & packaged OPKs
+build/
+
+# Upstream downloaded model/lexicon staging assets (re-exportable via tools/)
+tts_assets/
+
+# Local test e-books
+books/
+
+# Legacy/experimental unused model binaries (only active OPK assets are tracked)
+assets/tts/cmu_en.g2p
+assets/tts/kitten_pico_en.k2p
+assets/tts/tiny_cmu.g2p
+assets/tts/tinytts_en.t16
+assets/tts/tinyvoca_en.tv8
+
+# Editor / OS clutter
+*.swp
+*~
+.DS_Store
