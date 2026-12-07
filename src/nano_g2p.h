@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ereader {
@@ -45,6 +46,10 @@ public:
     bool is_loaded() const { return lex_us_.is_loaded(); }
     bool has_british() const { return lex_gb_.is_loaded(); }
 
+    /* Load custom pronunciation overrides ("Word = respelling" or "Word = /kokoro_ipa/") */
+    int load_pronunciation_overrides(const std::string &path);
+    uint64_t pronunciation_hash() const { return pron_hash_; }
+
     /* Convert English text into Kokoro phoneme IDs & Penn Treebank tag IDs
      * (bounded with 0 at both ends, ready for NanoTTS TextSide).
      * accent: 'a' = American English, 'b' = British English.
@@ -58,6 +63,8 @@ public:
 private:
     NanoLexicon lex_us_;
     NanoLexicon lex_gb_;
+    std::unordered_map<std::string, std::string> custom_overrides_;
+    uint64_t pron_hash_ = 0;
 
     bool lookup_single(const NanoLexicon &lex,
                        const std::string &word,
@@ -68,7 +75,8 @@ private:
                         const std::string &raw,
                         uint8_t tag_id,
                         char accent,
-                        std::vector<uint8_t> &out) const;
+                        std::vector<uint8_t> &out,
+                        int depth = 0) const;
 };
 
 } // namespace nano

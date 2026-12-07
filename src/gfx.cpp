@@ -563,7 +563,7 @@ void Gfx::draw_battery_icon(int x, int y, int pct, ColorRGB fg, ColorRGB accent,
     fill_rect(x + 2, y + 2, fill_w, inner_h, fc, 225);
 }
 
-bool Gfx::decode_image_bytes(const std::vector<uint8_t> &bytes, DecodedImage &out) {
+bool Gfx::decode_image_bytes(const std::vector<uint8_t> &bytes, DecodedImage &out, int max_dim) {
     if (bytes.empty()) return false;
     SDL_RWops *rw = SDL_RWFromConstMem(bytes.data(), (int)bytes.size());
     if (!rw) return false;
@@ -573,13 +573,49 @@ bool Gfx::decode_image_bytes(const std::vector<uint8_t> &bytes, DecodedImage &ou
     SDL_FreeSurface(raw);
     if (!conv) return false;
 
-    out.w = conv->w;
-    out.h = conv->h;
-    out.argb.resize((size_t)(out.w * out.h));
-    for (int y = 0; y < out.h; y++) {
-        std::memcpy(out.argb.data() + y * out.w,
-                    (const uint8_t *)conv->pixels + y * conv->pitch,
-                    (size_t)(out.w * 4));
+    const int sw = conv->w;
+    const int sh = conv->h;
+    if (max_dim > 0 && (sw > max_dim || sh > max_dim)) {
+        float sc = std::min((float)max_dim / (float)sw, (float)max_dim / (float)sh);
+        int dw = std::max(1, (int)(sw * sc + 0.5f));
+        int dh = std::max(1, (int)(sh * sc + 0.5f));
+        out.w = dw;
+        out.h = dh;
+        out.argb.resize((size_t)(dw * dh));
+        for (int y = 0; y < dh; y++) {
+            int sy0 = (y * sh) / dh;
+            int sy1 = std::max(sy0 + 1, ((y + 1) * sh) / dh);
+            if (sy1 > sh) sy1 = sh;
+            for (int x = 0; x < dw; x++) {
+                int sx0 = (x * sw) / dw;
+                int sx1 = std::max(sx0 + 1, ((x + 1) * sw) / dw);
+                if (sx1 > sw) sx1 = sw;
+                uint32_t sa = 0, sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int sy = sy0; sy < sy1; sy++) {
+                    const uint32_t *row = (const uint32_t *)((const uint8_t *)conv->pixels + sy * conv->pitch);
+                    for (int sx = sx0; sx < sx1; sx++) {
+                        uint32_t p = row[sx];
+                        sa += (p >> 24) & 0xFFU;
+                        sr += (p >> 16) & 0xFFU;
+                        sg += (p >> 8)  & 0xFFU;
+                        sb += p & 0xFFU;
+                        cnt++;
+                    }
+                }
+                if (cnt == 0) cnt = 1;
+                out.argb[(size_t)y * dw + x] =
+                    ((sa / cnt) << 24) | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        }
+    } else {
+        out.w = sw;
+        out.h = sh;
+        out.argb.resize((size_t)(out.w * out.h));
+        for (int y = 0; y < out.h; y++) {
+            std::memcpy(out.argb.data() + y * out.w,
+                        (const uint8_t *)conv->pixels + y * conv->pitch,
+                        (size_t)(out.w * 4));
+        }
     }
     SDL_FreeSurface(conv);
     return true;

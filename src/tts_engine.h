@@ -90,6 +90,7 @@ public:
     void set_speed(int speed_pct);
     void set_voice(int voice_idx);
     void set_sleep_timer(int minutes); /* 0=off, >0=minutes, -1=end of chapter */
+    int  reload_pronunciations();
 
     bool is_playing()   const { return state_playing_.load(); }
     bool is_paused()    const { return state_paused_.load(); }
@@ -131,6 +132,8 @@ private:
     uint32_t audio_dev_   = 0;
     int sample_rate_      = 22050;
     std::string cache_dir_;
+    std::string pron_path_;
+    uint64_t pron_hash_ = 0;
     uint32_t cache_writes_ = 0;
 
     /* Idle pre-buffer queue (synthesizes top 2 sentences of current page into disk cache) */
@@ -147,6 +150,8 @@ private:
     std::vector<SpeechChunk> chapter_chunks_;
     size_t next_synth_idx_ = 0;
     std::deque<ReadyAudioChunk> ready_q_;
+    ReadyAudioChunk last_completed_chunk_;
+    bool has_last_completed_ = false;
 
     std::atomic<bool> state_playing_{false};
     std::atomic<bool> state_paused_{false};

@@ -24,7 +24,7 @@ public:
     /* Scan book directories and merge with saved reading progress */
     void scan_library(std::vector<LibraryEntry> &entries) const;
 
-    /* Save single book reading progress & bookmarks */
+    /* Save single book reading progress, bookmarks & highlights */
     void save_book_state(const LibraryEntry &entry) const;
     void load_book_state(LibraryEntry &entry) const;
 
@@ -32,6 +32,10 @@ public:
     bool append_highlight(const std::string &book_title,
                           const std::string &chapter_title,
                           const std::string &quote_text) const;
+
+    /* Ensure starter pronunciations.txt exists; append/update an override entry */
+    void ensure_pronunciation_template() const;
+    bool upsert_pronunciation(const std::string &word, const std::string &replacement) const;
 
 private:
     std::string data_dir_;

@@ -102,6 +102,11 @@ public:
     int voice_count() const { return (int)voices_.size(); }
     const NanoVoiceInfo &voice_info(int idx) const;
 
+    int load_pronunciation_overrides(const std::string &path) {
+        return g2p_.load_pronunciation_overrides(path);
+    }
+    uint64_t pronunciation_hash() const { return g2p_.pronunciation_hash(); }
+
     void set_compute_mode(NanoComputeMode m) { mode_ = m; }
     NanoComputeMode compute_mode() const { return mode_; }
 

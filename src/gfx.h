@@ -72,7 +72,7 @@ public:
     void draw_battery_icon(int x, int y, int pct, ColorRGB fg, ColorRGB accent, int w = 18, int h = 10);
 
     /* Image decoding (PNG/JPEG via SDL2_image) & scaled blit with Night/Sepia safety */
-    static bool decode_image_bytes(const std::vector<uint8_t> &bytes, DecodedImage &out);
+    static bool decode_image_bytes(const std::vector<uint8_t> &bytes, DecodedImage &out, int max_dim = 0);
     void blit_image_scaled(const DecodedImage &img, int dx, int dy, int dw, int dh,
                            bool night_dim, ColorRGB paper_tint, int radius = 0);
 

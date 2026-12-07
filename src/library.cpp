@@ -41,6 +41,77 @@ void LibraryManager::init_paths() {
     ensure_dir(user_fonts_dir_);
     ensure_dir(voices_dir_);
     ensure_dir(books_dir_);
+    ensure_pronunciation_template();
+}
+
+void LibraryManager::ensure_pronunciation_template() const {
+    struct stat st{};
+    if (stat(pron_path_.c_str(), &st) == 0) return;
+    std::ofstream out(pron_path_);
+    if (!out.is_open()) return;
+    out << "# E-Reader+ Custom Pronunciation Overrides (Kokoro Nano + Micro-Voca)\n"
+        << "# Format:  Word = phonetic respelling   OR   Word = /kokoro_ipa/\n"
+        << "# Lines starting with # are comments. Matches are case-insensitive.\n"
+        << "# You can also add overrides in-app: Start -> Word Dictionary Lookup -> X!\n"
+        << "#\n"
+        << "# Examples (uncomment or add your own):\n"
+        << "# Barsoom = bar soom\n"
+        << "# Dejah = day zhah\n"
+        << "# Thoris = thor iss\n"
+        << "# Thoat = thoht\n"
+        << "# Mnementh = muh nemth\n"
+        << "# F'lar = fuh lar\n"
+        << "# Cthulhu = /kəθˈuːluː/\n";
+}
+
+bool LibraryManager::upsert_pronunciation(const std::string &word, const std::string &replacement) const {
+    if (word.empty() || replacement.empty()) return false;
+    ensure_pronunciation_template();
+    auto lower_s = [](const std::string &s) {
+        std::string r;
+        r.reserve(s.size());
+        for (unsigned char c : s) r.push_back((char)std::tolower(c));
+        return r;
+    };
+    auto trim_s = [](const std::string &s) {
+        size_t a = 0;
+        while (a < s.size() && std::isspace((unsigned char)s[a])) a++;
+        size_t b = s.size();
+        while (b > a && std::isspace((unsigned char)s[b - 1])) b--;
+        return s.substr(a, b - a);
+    };
+    std::string key_l = lower_s(trim_s(word));
+    std::string rep_t = trim_s(replacement);
+    if (key_l.empty() || rep_t.empty()) return false;
+
+    std::vector<std::string> lines;
+    bool updated = false;
+    {
+        std::ifstream in(pron_path_);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::string t = trim_s(line);
+            if (!t.empty() && t[0] != '#') {
+                size_t sep = t.find('=');
+                if (sep == std::string::npos) sep = t.find('\t');
+                if (sep != std::string::npos) {
+                    if (lower_s(trim_s(t.substr(0, sep))) == key_l) {
+                        lines.push_back(trim_s(word) + " = " + rep_t);
+                        updated = true;
+                        continue;
+                    }
+                }
+            }
+            lines.push_back(line);
+        }
+    }
+    if (!updated) {
+        lines.push_back(trim_s(word) + " = " + rep_t);
+    }
+    std::ofstream out(pron_path_);
+    if (!out.is_open()) return false;
+    for (const auto &l : lines) out << l << "\n";
+    return true;
 }
 
 void LibraryManager::load_config(ReaderConfig &cfg) const {
@@ -66,11 +137,13 @@ void LibraryManager::load_config(ReaderConfig &cfg) const {
         else if (k == "orientation") cfg.orientation = (Orientation)std::max(0, std::min(2, v));
         else if (k == "swap_lr")     cfg.swap_lr_portrait = (v != 0);
         else if (k == "footer_mode") cfg.footer_mode = (FooterMode)std::max(0, std::min((int)FooterMode::COUNT - 1, v));
-        else if (k == "tts_voice")   cfg.tts_voice_idx = std::max(0, std::min(5, v));
+        else if (k == "tts_voice")   cfg.tts_voice_idx = std::max(0, std::min(9, v));
         else if (k == "tts_speed")   cfg.tts_speed_pct = std::max(75, std::min(200, v));
         else if (k == "tts_word_hl") cfg.tts_word_hl = (v != 0);
         else if (k == "tts_sleep")   cfg.tts_sleep_min = v;
         else if (k == "tts_prebuf")  cfg.tts_idle_prebuffer = (v != 0);
+        else if (k == "lib_grid")    cfg.lib_grid_view = (v != 0);
+        else if (k == "lib_sort")    cfg.lib_sort_mode = std::max(0, std::min(3, v));
     }
 }
 
@@ -95,13 +168,16 @@ void LibraryManager::save_config(const ReaderConfig &cfg) const {
         << "tts_speed="   << cfg.tts_speed_pct << "\n"
         << "tts_word_hl=" << (cfg.tts_word_hl ? 1 : 0) << "\n"
         << "tts_sleep="   << cfg.tts_sleep_min << "\n"
-        << "tts_prebuf="  << (cfg.tts_idle_prebuffer ? 1 : 0) << "\n";
+        << "tts_prebuf="  << (cfg.tts_idle_prebuffer ? 1 : 0) << "\n"
+        << "lib_grid="    << (cfg.lib_grid_view ? 1 : 0) << "\n"
+        << "lib_sort="    << cfg.lib_sort_mode << "\n";
 }
 
 void LibraryManager::load_book_state(LibraryEntry &entry) const {
     std::ifstream in(data_dir_ + "/books_state/" + entry.id + ".ini");
     if (!in.is_open()) return;
     entry.bookmarks.clear();
+    entry.highlights.clear();
     std::string line;
     while (std::getline(in, line)) {
         size_t eq = line.find('=');
@@ -125,11 +201,36 @@ void LibraryManager::load_book_state(LibraryEntry &entry) const {
                 bm.label       = v.substr(p2 + 1);
                 entry.bookmarks.push_back(std::move(bm));
             }
+        } else if (k == "hl") {
+            /* Format: chapter|start|end|ts|ch_title|text */
+            size_t p1 = v.find('|');
+            size_t p2 = (p1 != std::string::npos) ? v.find('|', p1 + 1) : std::string::npos;
+            size_t p3 = (p2 != std::string::npos) ? v.find('|', p2 + 1) : std::string::npos;
+            size_t p4 = (p3 != std::string::npos) ? v.find('|', p3 + 1) : std::string::npos;
+            size_t p5 = (p4 != std::string::npos) ? v.find('|', p4 + 1) : std::string::npos;
+            if (p5 != std::string::npos) {
+                Highlight hl;
+                hl.book_id       = entry.id;
+                hl.book_title    = entry.title;
+                hl.chapter_idx   = std::atoi(v.substr(0, p1).c_str());
+                hl.start_offset  = (uint32_t)std::strtoul(v.substr(p1 + 1, p2 - p1 - 1).c_str(), nullptr, 10);
+                hl.end_offset    = (uint32_t)std::strtoul(v.substr(p2 + 1, p3 - p2 - 1).c_str(), nullptr, 10);
+                hl.created_at    = std::strtoull(v.substr(p3 + 1, p4 - p3 - 1).c_str(), nullptr, 10);
+                hl.chapter_title = v.substr(p4 + 1, p5 - p4 - 1);
+                hl.text          = v.substr(p5 + 1);
+                entry.highlights.push_back(std::move(hl));
+            }
         }
     }
 }
 
 void LibraryManager::save_book_state(const LibraryEntry &entry) const {
+    auto sanitize = [](std::string s) {
+        for (char &c : s) {
+            if (c == '|' || c == '\r' || c == '\n') c = ' ';
+        }
+        return s;
+    };
     std::ofstream out(data_dir_ + "/books_state/" + entry.id + ".ini");
     if (!out.is_open()) return;
     out << "chapter="  << entry.last_chapter << "\n"
@@ -139,7 +240,12 @@ void LibraryManager::save_book_state(const LibraryEntry &entry) const {
         << "read_sec=" << entry.read_seconds << "\n"
         << "finished=" << (entry.finished ? 1 : 0) << "\n";
     for (const auto &bm : entry.bookmarks) {
-        out << "bm=" << bm.chapter_idx << "|" << bm.byte_offset << "|" << bm.label << "\n";
+        out << "bm=" << bm.chapter_idx << "|" << bm.byte_offset << "|" << sanitize(bm.label) << "\n";
+    }
+    for (const auto &hl : entry.highlights) {
+        out << "hl=" << hl.chapter_idx << "|" << hl.start_offset << "|" << hl.end_offset
+            << "|" << hl.created_at << "|" << sanitize(hl.chapter_title)
+            << "|" << sanitize(hl.text) << "\n";
     }
 }
 

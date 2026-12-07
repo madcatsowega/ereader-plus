@@ -245,10 +245,34 @@ public:
         return true;
     }
 
+    void set_pronunciation_path(const std::string &path) {
+        pron_path_ = path;
+        if (nano_engine_.is_loaded()) {
+            nano_engine_.load_pronunciation_overrides(pron_path_);
+        }
+    }
+
+    int reload_pronunciations(uint64_t *hash_out = nullptr) {
+        int cnt = 0;
+        if (nano_engine_.is_loaded()) {
+            cnt = nano_engine_.load_pronunciation_overrides(pron_path_);
+            if (hash_out) *hash_out = nano_engine_.pronunciation_hash();
+        } else {
+            /* Compute hash even before lazy model load so cache keys stay accurate */
+            nano::NanoG2P tmp;
+            cnt = tmp.load_pronunciation_overrides(pron_path_);
+            if (hash_out) *hash_out = tmp.pronunciation_hash();
+        }
+        return cnt;
+    }
+
 private:
     bool ensure_nano_ready() {
         if (!nano_engine_.is_loaded()) {
             if (!nano_engine_.load(nano_model_, nano_voices_, nano_lex_us_, nano_lex_gb_)) return false;
+            if (!pron_path_.empty()) {
+                nano_engine_.load_pronunciation_overrides(pron_path_);
+            }
             /* Q8_BLOCKS_D16_IO: 20 ConvNeXt 128<->384 blocks on dual-core 2x3 Q8MAC + AUX,
              * 4 delicate inp/head layers on 16-bit 2x3 D16MAC (env_corr=0.99954, crisp studio phase!). */
             nano_engine_.set_compute_mode(nano::NanoComputeMode::Q8_BLOCKS_D16_IO);
@@ -324,6 +348,7 @@ private:
     std::string nano_model_, nano_voices_, nano_lex_us_, nano_lex_gb_;
     std::string micro_model_, voca_model_, voca_lex_;
     std::string tiny_model_, tiny_g2p_;
+    std::string pron_path_;
     nano::NanoTtsEngine nano_engine_;
     voca::TinyVocaEngine micro_engine_;
     voca::TinyVocaEngine voca_engine_;
@@ -522,6 +547,9 @@ const char *TtsEngine::voice_desc(int voice_idx) {
 std::string TtsEngine::cache_path_for(const std::string &text, int voice_idx, int speed_pct) const {
     if (cache_dir_.empty()) return "";
     std::string key = text + "|" + std::to_string(voice_idx) + "|" + std::to_string(speed_pct) + "|v4";
+    if (pron_hash_ != 0) {
+        key += "|p" + std::to_string((unsigned long long)pron_hash_);
+    }
     uint64_t h = fnv1a_64(key);
     char buf[32];
     std::snprintf(buf, sizeof(buf), "/%016llx.ttc", (unsigned long long)h);
@@ -625,15 +653,13 @@ bool TtsEngine::init(const std::string &voice_dir,
                      const std::string &bundled_tts_dir,
                      const std::string &pron_dict_path,
                      const std::string &cache_dir) {
-    if (!pron_dict_path.empty()) {
-        parser_.load_pronunciation_dict(pron_dict_path);
-    }
+    pron_path_ = pron_dict_path;
     cache_dir_ = cache_dir;
     if (!cache_dir_.empty()) {
         ensure_dir_exists(cache_dir_);
     }
 
-    /* 1. Try Unified Dual-Core Neural Backend: Tiny-Voca (Fast F2/M2) + TinyTTS 1.22M (HQ) */
+    /* 1. Try Unified Dual-Core Neural Backend: Kokoro Nano (8 US/UK voices) + Micro-Voca */
     if (!backend_) {
         auto find_asset = [&](const std::string &fname) -> std::string {
             if (tts_file_exists(voice_dir + "/" + fname)) return voice_dir + "/" + fname;
@@ -657,6 +683,8 @@ bool TtsEngine::init(const std::string &voice_dir,
             (!mm.empty() && !vl.empty()) || (!vm.empty() && !vl.empty()) || (!tm.empty() && !tg.empty())) {
             auto *hb = new HybridNeuralBackend();
             if (hb->configure(nm, nv, nu, ng, mm, vm, vl, tm, tg)) {
+                hb->set_pronunciation_path(pron_path_);
+                hb->reload_pronunciations(&pron_hash_);
                 backend_ = hb;
             } else {
                 delete hb;
@@ -856,6 +884,35 @@ void TtsEngine::pause() {
 
 void TtsEngine::resume() {
     if (!state_playing_.load()) return;
+    /* Smart Resume: replay active sentence from start (or previous sentence if < 0.5s in!) */
+    if (audio_dev_ != 0) SDL_LockAudioDevice(audio_dev_);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!ready_q_.empty()) {
+            const size_t half_sec = (size_t)std::max(1, sample_rate_ / 2);
+            if (ready_q_.front().play_pos > half_sec) {
+                ready_q_.front().play_pos = 0;
+            } else if (has_last_completed_ && !last_completed_chunk_.pcm.empty() &&
+                       last_completed_chunk_.chunk_index + 1U == ready_q_.front().chunk_index) {
+                last_completed_chunk_.play_pos = 0;
+                ready_q_.push_front(std::move(last_completed_chunk_));
+                has_last_completed_ = false;
+            } else {
+                ready_q_.front().play_pos = 0;
+            }
+            const ReadyAudioChunk &front = ready_q_.front();
+            cur_hl_.active      = true;
+            cur_hl_.chapter_idx = front.chunk.chapter_idx;
+            cur_hl_.chunk_index = front.chunk_index;
+            cur_hl_.sent_offset = front.chunk.text_offset;
+            cur_hl_.sent_len    = front.chunk.text_length;
+            if (!front.chunk.words.empty()) {
+                cur_hl_.word_offset = front.chunk.words.front().chapter_byte_offset;
+                cur_hl_.word_len    = front.chunk.words.front().byte_len;
+            }
+        }
+    }
+    if (audio_dev_ != 0) SDL_UnlockAudioDevice(audio_dev_);
     state_paused_.store(false);
     if (audio_dev_ != 0) SDL_PauseAudioDevice(audio_dev_, 0);
 }
@@ -876,6 +933,8 @@ void TtsEngine::stop() {
         state_paused_.store(false);
         state_buffering_.store(false);
         ready_q_.clear();
+        has_last_completed_ = false;
+        last_completed_chunk_.pcm.clear();
         cur_hl_.active = false;
     }
     if (audio_dev_ != 0) SDL_UnlockAudioDevice(audio_dev_);
@@ -890,6 +949,8 @@ void TtsEngine::skip_sentences(int delta) {
             int cur_idx = (int)cur_hl_.chunk_index;
             int target = std::max(0, std::min((int)chapter_chunks_.size() - 1, cur_idx + delta));
             ready_q_.clear();
+            has_last_completed_ = false;
+            last_completed_chunk_.pcm.clear();
             next_synth_idx_ = (size_t)target;
             cur_hl_.chunk_index = (uint32_t)target;
             cur_hl_.sent_offset = chapter_chunks_[(size_t)target].text_offset;
@@ -912,7 +973,18 @@ void TtsEngine::set_speed(int speed_pct) {
 
 void TtsEngine::set_voice(int voice_idx) {
     std::lock_guard<std::mutex> lk(mtx_);
-    voice_idx_ = std::max(0, std::min(5, voice_idx));
+    voice_idx_ = std::max(0, std::min(voice_count() - 1, voice_idx));
+}
+
+int TtsEngine::reload_pronunciations() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!backend_ || backend_->kind() != TtsBackendKind::HYBRID_DUALCORE) return 0;
+    auto *hb = static_cast<HybridNeuralBackend *>(backend_);
+    hb->set_pronunciation_path(pron_path_);
+    uint64_t h = 0;
+    int cnt = hb->reload_pronunciations(&h);
+    pron_hash_ = h;
+    return cnt;
 }
 
 void TtsEngine::set_sleep_timer(int minutes) {
@@ -1110,6 +1182,9 @@ void TtsEngine::audio_callback(uint8_t *stream, int len) {
         }
 
         if (front.play_pos >= front.pcm.size()) {
+            last_completed_chunk_ = std::move(ready_q_.front());
+            last_completed_chunk_.play_pos = 0;
+            has_last_completed_ = true;
             ready_q_.pop_front();
             cv_.notify_one();
         }

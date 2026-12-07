@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <fstream>
 
 namespace ereader {
 namespace nano {
@@ -1072,12 +1073,173 @@ bool NanoG2P::lookup_single(const NanoLexicon &lex,
     return false;
 }
 
+/* Encode a direct Kokoro IPA string (inside /.../) into exact Kokoro vocab IDs */
+static void encode_kokoro_ipa(const std::string &ipa, std::vector<uint8_t> &out) {
+    size_t i = 0;
+    const size_t n = ipa.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)ipa[i];
+        if (c == ' ' || c == '\t') {
+            if (!out.empty() && out.back() != TOK_SP) out.push_back(TOK_SP);
+            i++;
+            continue;
+        }
+        /* Check multi-byte UTF-8 IPA symbols first */
+        if (c >= 0x80) {
+            int len = ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 1;
+            if (i + (size_t)len <= n) {
+                std::string sym = ipa.substr(i, (size_t)len);
+                i += (size_t)len;
+                if      (sym == "\xCB\x88") out.push_back(ID_STR1);    /* ˈ */
+                else if (sym == "\xCB\x8C") out.push_back(ID_STR2);    /* ˌ */
+                else if (sym == "\xCB\x90") out.push_back(ID_LEN);     /* ː */
+                else if (sym == "\xC9\x91") out.push_back(ID_AA);      /* ɑ */
+                else if (sym == "\xC9\x92") out.push_back(ID_LOT_GB);  /* ɒ */
+                else if (sym == "\xC3\xA6") out.push_back(ID_AE);      /* æ */
+                else if (sym == "\xC9\x94") out.push_back(ID_AO);      /* ɔ */
+                else if (sym == "\xC3\xB0") out.push_back(ID_DH);      /* ð */
+                else if (sym == "\xCA\xA4") out.push_back(ID_JH);      /* ʤ */
+                else if (sym == "\xC9\x99") out.push_back(ID_SCHWA);   /* ə */
+                else if (sym == "\xC9\x9B") out.push_back(ID_EH);      /* ɛ */
+                else if (sym == "\xC9\x9C") out.push_back(ID_ER);      /* ɜ */
+                else if (sym == "\xC9\xA1") out.push_back(ID_G);       /* ɡ */
+                else if (sym == "\xC9\xAA") out.push_back(ID_IH);      /* ɪ */
+                else if (sym == "\xC5\x8B") out.push_back(ID_NG);      /* ŋ */
+                else if (sym == "\xCE\xB8") out.push_back(ID_TH);      /* θ */
+                else if (sym == "\xC9\xB9") out.push_back(ID_R);       /* ɹ */
+                else if (sym == "\xCA\x83") out.push_back(ID_SH);      /* ʃ */
+                else if (sym == "\xCA\xA7") out.push_back(ID_CH);      /* ʧ */
+                else if (sym == "\xCA\x8A") out.push_back(ID_UH);      /* ʊ */
+                else if (sym == "\xCA\x8C") out.push_back(ID_AH);      /* ʌ */
+                else if (sym == "\xCA\x92") out.push_back(ID_ZH);      /* ʒ */
+                else if (sym == "\xE1\xB5\x8A") out.push_back(ID_SYL); /* ᵊ */
+                else if (sym == "\xE1\xB5\xBB") out.push_back(ID_IH_RED); /* ᵻ */
+            } else {
+                i++;
+            }
+            continue;
+        }
+        /* ASCII Kokoro symbols + convenient IPA aliases (g->ɡ, r->ɹ, eɪ/aɪ/oʊ/aʊ/ɔɪ/tʃ/dʒ) */
+        i++;
+        switch (c) {
+            case 'A': out.push_back(ID_A_DIP); break;
+            case 'I': out.push_back(ID_I_DIP); break;
+            case 'O': out.push_back(ID_O_DIP); break;
+            case 'Q': out.push_back(ID_Q_DIP); break;
+            case 'W': out.push_back(ID_W_DIP); break;
+            case 'Y': out.push_back(ID_Y_DIP); break;
+            case 'a': out.push_back(ID_A_GB);  break;
+            case 'b': out.push_back(ID_B);     break;
+            case 'd': out.push_back(ID_D);     break;
+            case 'f': out.push_back(ID_F);     break;
+            case 'g': out.push_back(ID_G);     break;
+            case 'h': out.push_back(ID_H);     break;
+            case 'i': out.push_back(ID_I_LONG);break;
+            case 'j': out.push_back(ID_J);     break;
+            case 'k': out.push_back(ID_K);     break;
+            case 'l': out.push_back(ID_L);     break;
+            case 'm': out.push_back(ID_M);     break;
+            case 'n': out.push_back(ID_N);     break;
+            case 'p': out.push_back(ID_P);     break;
+            case 'r': out.push_back(ID_R);     break;
+            case 's': out.push_back(ID_S);     break;
+            case 't': out.push_back(ID_T);     break;
+            case 'u': out.push_back(ID_U_LONG);break;
+            case 'v': out.push_back(ID_V);     break;
+            case 'w': out.push_back(ID_W);     break;
+            case 'z': out.push_back(ID_Z);     break;
+            default: break;
+        }
+    }
+}
+
+static std::string trim_ws(const std::string &s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace((unsigned char)s[a])) a++;
+    size_t b = s.size();
+    while (b > a && std::isspace((unsigned char)s[b - 1])) b--;
+    return s.substr(a, b - a);
+}
+
+int NanoG2P::load_pronunciation_overrides(const std::string &path) {
+    custom_overrides_.clear();
+    pron_hash_ = 0;
+    if (path.empty()) return 0;
+    std::ifstream in(path);
+    if (!in.is_open()) return 0;
+
+    uint64_t h = 14695981039346656037ULL;
+    auto hash_str = [&](const std::string &s) {
+        for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+    };
+
+    std::string line;
+    int count = 0;
+    while (std::getline(in, line)) {
+        std::string t = trim_ws(line);
+        if (t.empty() || t[0] == '#') continue;
+        size_t sep = t.find('=');
+        if (sep == std::string::npos) sep = t.find('\t');
+        if (sep == std::string::npos) continue;
+        std::string k = to_lower_ascii(trim_ws(t.substr(0, sep)));
+        std::string v = trim_ws(t.substr(sep + 1));
+        if (k.empty() || v.empty()) continue;
+        custom_overrides_[k] = v;
+        hash_str(k); hash_str("="); hash_str(v); hash_str("\n");
+        count++;
+    }
+    if (count > 0) pron_hash_ = (h == 0) ? 1ULL : h;
+    return count;
+}
+
 void NanoG2P::phonemize_word(const NanoLexicon &lex,
                              const std::string &raw,
                              uint8_t tag_id,
                              char accent,
-                             std::vector<uint8_t> &out) const {
+                             std::vector<uint8_t> &out,
+                             int depth) const {
     if (raw.empty()) return;
+
+    /* Check user custom pronunciation overrides first (exact, possessive 's, or plural s) */
+    if (!custom_overrides_.empty() && depth < 3) {
+        std::string lw = to_lower_ascii(raw);
+        bool add_s = false;
+        auto it = custom_overrides_.find(lw);
+        if (it == custom_overrides_.end() && lw.size() > 2 && ends_with(lw, "'s")) {
+            it = custom_overrides_.find(lw.substr(0, lw.size() - 2));
+            if (it != custom_overrides_.end()) add_s = true;
+        }
+        if (it == custom_overrides_.end() && lw.size() > 3 && lw.back() == 's') {
+            it = custom_overrides_.find(lw.substr(0, lw.size() - 1));
+            if (it != custom_overrides_.end()) add_s = true;
+        }
+        if (it != custom_overrides_.end()) {
+            const std::string &rep = it->second;
+            if (rep.size() >= 2 && rep.front() == '/' && rep.back() == '/') {
+                encode_kokoro_ipa(rep.substr(1, rep.size() - 2), out);
+            } else {
+                size_t pos = 0;
+                bool first = true;
+                while (pos < rep.size()) {
+                    while (pos < rep.size() && (std::isspace((unsigned char)rep[pos]) || rep[pos] == '-')) pos++;
+                    size_t st = pos;
+                    while (pos < rep.size() && !std::isspace((unsigned char)rep[pos]) && rep[pos] != '-') pos++;
+                    if (pos > st) {
+                        if (!first) out.push_back(TOK_SP);
+                        phonemize_word(lex, rep.substr(st, pos - st), tag_id, accent, out, depth + 1);
+                        first = false;
+                    }
+                }
+            }
+            if (add_s && !out.empty()) {
+                uint8_t last = out.back();
+                if (is_sibilant(last)) { out.push_back(ID_IH_RED); out.push_back(ID_Z); }
+                else if (is_voiceless(last)) { out.push_back(ID_S); }
+                else { out.push_back(ID_Z); }
+            }
+            return;
+        }
+    }
 
     /* Hyphenated word: try whole first, then split on '-' */
     if (raw.find('-') != std::string::npos) {
@@ -1089,7 +1251,7 @@ void NanoG2P::phonemize_word(const NanoLexicon &lex,
             std::string part = (dash == std::string::npos) ? raw.substr(start) : raw.substr(start, dash - start);
             if (!part.empty()) {
                 if (!first) out.push_back(TOK_SP);
-                phonemize_word(lex, part, tag_id, accent, out);
+                phonemize_word(lex, part, tag_id, accent, out, depth + 1);
                 first = false;
             }
             if (dash == std::string::npos) break;

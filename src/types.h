@@ -109,11 +109,15 @@ struct ReaderConfig {
     bool        instant_resume   = false;
 
     /* TTS settings */
-    int         tts_voice_idx      = 0;     /* 0=Micro Story F, 1=Micro Story M, 2=Micro Asst F, 3=Tiny Voca F, 4=Tiny Voca M, 5=TinyTTS Male */
+    int         tts_voice_idx      = 0;     /* 0..7=Kokoro Nano US/UK, 8..9=Micro-Voca */
     int         tts_speed_pct      = 100;   /* 75..200 (%) */
     bool        tts_word_hl        = true;  /* Word-by-word karaoke highlight */
     int         tts_sleep_min      = 0;     /* 0=Off, 15, 30, 60, -1=End of Chapter */
     bool        tts_idle_prebuffer = true;  /* Quietly pre-cache current page while reading */
+
+    /* Library view & sorting */
+    bool        lib_grid_view      = true;  /* true=Cover-Art Shelf Grid, false=List View */
+    int         lib_sort_mode      = 0;     /* 0=Recent, 1=Title, 2=Author, 3=Progress */
 };
 
 /* =========================================================================
@@ -175,6 +179,17 @@ struct Bookmark {
     uint32_t byte_offset = 0;
     std::string label;
     std::string excerpt;
+};
+
+struct Highlight {
+    std::string book_id;
+    std::string book_title;
+    int         chapter_idx = 0;
+    std::string chapter_title;
+    uint32_t    start_offset = 0;
+    uint32_t    end_offset   = 0;
+    std::string text;
+    uint64_t    created_at   = 0;
 };
 
 struct Book {
@@ -246,8 +261,9 @@ struct LibraryEntry {
     uint64_t    last_opened  = 0;
     uint32_t    read_seconds = 0;
     bool        finished     = false;
-    std::vector<Bookmark> bookmarks;
-    std::vector<uint8_t>  cover_bytes;
+    std::vector<Bookmark>  bookmarks;
+    std::vector<Highlight> highlights;
+    std::vector<uint8_t>   cover_bytes;
 };
 
 } /* namespace ereader */
