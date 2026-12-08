@@ -25,7 +25,8 @@ from PyQt5.QtWidgets import (
     QTabWidget, QLabel, QPushButton, QComboBox, QSpinBox, QSlider,
     QCheckBox, QLineEdit, QFileDialog, QTableWidget, QTableWidgetItem,
     QHeaderView, QProgressBar, QMessageBox, QGroupBox, QSplitter,
-    QAbstractItemView, QDialog, QListWidget, QDialogButtonBox, QFrame
+    QAbstractItemView, QDialog, QListWidget, QDialogButtonBox, QFrame,
+    QScrollArea
 )
 
 from reader_widget import ReaderTabWidget
@@ -823,11 +824,22 @@ class EReaderStudioWindow(QMainWindow):
         self.ed_p_val.setFocus()
 
     # ------------------------------------------------------------------
-    # Tab 1: Audiobook Baker
+    # Tab 1: Audiobook Baker (scrollable upper config/chapters + pinned bottom transport)
     # ------------------------------------------------------------------
     def _build_baker_tab(self) -> QWidget:
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(8)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(2, 2, 6, 4)
         lay.setSpacing(8)
 
         # Book selection group
@@ -933,11 +945,15 @@ class EReaderStudioWindow(QMainWindow):
         self.tbl_chapters.setColumnWidth(4, 155)
         self.tbl_chapters.setAlternatingRowColors(True)
         self.tbl_chapters.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_chapters.setMinimumHeight(250)
         self.tbl_chapters.itemChanged.connect(self._update_selected_estimate)
         c_lay.addWidget(self.tbl_chapters, 1)
         lay.addWidget(gb_ch, 1)
 
-        # Action & Progress Bar
+        scroll.setWidget(w)
+        outer_lay.addWidget(scroll, 1)
+
+        # Pinned Action & Progress Bar (always visible at bottom!)
         prog_box = QHBoxLayout()
         self.btn_bake = QPushButton("Bake Selected Chapters")
         self.btn_bake.setObjectName("PrimaryBtn")
@@ -958,18 +974,18 @@ class EReaderStudioWindow(QMainWindow):
         prog_box.addWidget(self.btn_cancel)
         prog_box.addStretch()
         prog_box.addWidget(self.btn_sync)
-        lay.addLayout(prog_box)
+        outer_lay.addLayout(prog_box)
 
         self.pbar = QProgressBar()
         self.pbar.setValue(0)
-        lay.addWidget(self.pbar)
+        outer_lay.addWidget(self.pbar)
 
         self.lbl_status = QLabel("Ready. Load an e-book to begin.")
         self.lbl_status.setStyleSheet("color: #B4BCC8;")
         self.lbl_status.setWordWrap(True)
-        lay.addWidget(self.lbl_status)
+        outer_lay.addWidget(self.lbl_status)
 
-        return w
+        return outer
 
     # ------------------------------------------------------------------
     # Tab 2: Pronunciation Studio
