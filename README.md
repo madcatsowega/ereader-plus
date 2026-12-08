@@ -1,6 +1,6 @@
 # E-Reader+ for RS-97 Plus
 
-**A modern, distraction-free e-book reader and real-time offline neural audiobook player — built natively for a $29, 2009-era 32-bit MIPS retro handheld.**
+**A modern, distraction-free e-book reader and real-time offline neural audiobook player — built natively for Anbernic's early RS97 Plus handheld which runs on a 2009-era 32-bit MIPS chip.**
 
 [**Download Latest Release (`ereader-plus.opk`)**](https://github.com/madcatsowega/ereader-plus/releases/latest)
 
@@ -8,7 +8,7 @@
 
 ## What It Does
 
-E-Reader+ turns an **RS-97 Plus (Ingenic JZ4760B, RetroFW 2.3+ / 2.4+)** into a razor-sharp pocket e-reader and offline audiobook player with **no internet, no cloud APIs, and no external phone required**.
+E-Reader+ turns an **RS-97 Plus (Ingenic JZ4760B, RetroFW 2.3+)** into a razor-sharp pocket e-reader and offline audiobook player with **no internet, no cloud APIs required**.
 
 ### Reading Experience
 - **Crisp Native Typography (Zero Scaling Blur):** Renders 1:1 to the `320×480` IPS panel with aspect-corrected FreeType2 fonts (5 bundled serif/sans/mono families + drop-in `.ttf`/`.otf` support), daylight stem darkening, and low-glare night anti-bloom.
@@ -28,8 +28,8 @@ Press **`A`** on any page and E-Reader+ reads your book aloud with **word-by-wor
 
 - **Pocket Audiobook Mode with Key-Lock:** Turns the screen completely off while listening and locks out stray pocket button bumps (double-tap `START` to unlock).
 - **Smart Resume:** Automatically replays the active (or previous) sentence when you unpause so you never lose your place.
-- **Unfamiliar Name Scanner + Live Audition:** Scans sci-fi/fantasy books against Kokoro's 370,000-word US & UK dictionaries to find unfamiliar names (*Dejah*, *Thoris*, *Mnementh*, *F'lar*), lets you **hear Kokoro say each name out loud on the spot (`Y`)**, and lets you type a phonetic respelling right on the handheld (`pronunciations.txt`, supporting both plain respellings and `/IPA/`).
-- **Pre-Bake Chapters or Whole Books (4:1 ADPCM):** Bake a chapter (~15 min) or an entire novel overnight (auto-dimming, 100% resumable, ~300 MB per 7-hour book) into permanent SD storage so playback later uses `< 2%` CPU for marathon battery life.
+- **Unfamiliar Name Scanner + Live Audition:** Scans sci-fi/fantasy books against Kokoro's 370,000-word US & UK dictionaries to find unfamiliar names (IE things like *Dejah*, *Thoris*, *Mnementh*, *F'lar*), lets you **hear Kokoro say each name out loud on the spot (`Y`)**, and lets you type a phonetic respelling right on the handheld (`pronunciations.txt`, supporting both plain respellings and `/IPA/`).
+- **Pre-Bake Chapters or Whole Books (4:1 ADPCM):** Instead of having the TTS engine process each sentence as it plays, you can pre-process a chapter or the whole book. Later playback then utlizes very little CPU and gives you much better battery life.
 
 ---
 
