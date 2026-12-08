@@ -52,7 +52,7 @@ LDFLAGS_TARGET  := -L$(SYSROOT)/usr/lib \
                    -lSDL2 -lSDL2_image -lgc200 -lfreetype -lzip -lexpat -lpng -ljpeg -lz \
                    -lpthread -lm -latomic
 
-.PHONY: all opk test test-tinytts test-nano clean dirs
+.PHONY: all opk test test-tinytts test-nano companion clean dirs
 
 all: dirs build/mips/$(APP)
 

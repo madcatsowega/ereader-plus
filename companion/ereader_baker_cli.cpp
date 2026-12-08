@@ -26,6 +26,9 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -88,6 +91,64 @@ static void encode_ima_adpcm(const int16_t *pcm, size_t n, std::vector<uint8_t> 
         if ((i & 1U) == 0) out[i >> 1] = nib;
         else               out[i >> 1] |= (uint8_t)(nib << 4);
     }
+}
+
+static void decode_ima_adpcm(const uint8_t *in, size_t n, int16_t *pcm) {
+    int pred = 0;
+    int idx = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t nib = ((i & 1U) == 0) ? (in[i >> 1] & 0x0FU) : ((in[i >> 1] >> 4) & 0x0FU);
+        int step = kImaStepTable[idx];
+        int vpdiff = step >> 3;
+        if (nib & 4) vpdiff += step;
+        if (nib & 2) vpdiff += (step >> 1);
+        if (nib & 1) vpdiff += (step >> 2);
+        if (nib & 8) pred -= vpdiff;
+        else         pred += vpdiff;
+        if (pred > 32767) pred = 32767;
+        else if (pred < -32768) pred = -32768;
+        idx += kImaIndexTable[nib];
+        if (idx < 0) idx = 0;
+        else if (idx > 88) idx = 88;
+        pcm[i] = (int16_t)pred;
+    }
+}
+
+static bool load_ttc_file(const std::string &path,
+                          std::vector<int16_t> &out_pcm,
+                          uint32_t &out_sr,
+                          std::vector<std::pair<uint32_t, uint32_t>> &out_words) {
+    if (path.empty()) return false;
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr[16];
+    if (std::fread(hdr, 1, 16, f) != 16) { std::fclose(f); return false; }
+    bool is_v1 = (std::memcmp(hdr, "TTC1", 4) == 0);
+    bool is_v2 = (std::memcmp(hdr, "TTC2", 4) == 0);
+    if (!is_v1 && !is_v2) { std::fclose(f); return false; }
+    uint32_t sr = 0, nw = 0, ns = 0;
+    std::memcpy(&sr, hdr + 4, 4);
+    std::memcpy(&nw, hdr + 8, 4);
+    std::memcpy(&ns, hdr + 12, 4);
+    if (sr == 0 || ns == 0 || ns > 2000000 || nw > 4096) { std::fclose(f); return false; }
+    out_words.resize(nw);
+    for (uint32_t i = 0; i < nw; i++) {
+        uint32_t se[2];
+        if (std::fread(se, 4, 2, f) != 2) { std::fclose(f); return false; }
+        out_words[i] = {se[0], se[1]};
+    }
+    out_pcm.resize(ns);
+    if (is_v1) {
+        if (std::fread(out_pcm.data(), 2, ns, f) != ns) { std::fclose(f); return false; }
+    } else {
+        size_t nb = (ns + 1U) / 2U;
+        std::vector<uint8_t> enc(nb);
+        if (std::fread(enc.data(), 1, nb, f) != nb) { std::fclose(f); return false; }
+        decode_ima_adpcm(enc.data(), ns, out_pcm.data());
+    }
+    std::fclose(f);
+    out_sr = sr;
+    return true;
 }
 
 static uint64_t fnv1a_64(const std::string &s) {
@@ -194,6 +255,9 @@ static bool save_ttc2(const std::string &path,
     encode_ima_adpcm(pcm.data(), ns, enc);
     std::fwrite(enc.data(), 1, enc.size(), f);
     std::fclose(f);
+#ifdef _WIN32
+    std::remove(path.c_str());
+#endif
     std::rename(tmp.c_str(), path.c_str());
     if (bytes_written) *bytes_written = 16ULL + (uint64_t)nw * 8ULL + (uint64_t)enc.size();
     return true;
@@ -313,16 +377,24 @@ static std::string basename_of(const std::string &p) {
     return (sl == std::string::npos) ? p : p.substr(sl + 1);
 }
 
+static void mkdir_one(const std::string &d) {
+#ifdef _WIN32
+    _mkdir(d.c_str());
+#else
+    mkdir(d.c_str(), 0755);
+#endif
+}
+
 static void mkdir_p(const std::string &dir) {
     if (dir.empty()) return;
     std::string cur;
     for (size_t i = 0; i < dir.size(); i++) {
         cur.push_back(dir[i]);
-        if (dir[i] == '/' && cur.size() > 1) {
-            mkdir(cur.c_str(), 0755);
+        if ((dir[i] == '/' || dir[i] == '\\') && cur.size() > 1) {
+            mkdir_one(cur);
         }
     }
-    mkdir(cur.c_str(), 0755);
+    mkdir_one(cur);
 }
 
 static bool synthesize_chunk_exact(nano::NanoTtsEngine &engine,
@@ -436,6 +508,7 @@ int main(int argc, char **argv) {
     int speed_pct = 100;
     int threads = (int)std::max(1u, std::thread::hardware_concurrency());
     int limit = 200;
+    int chapter_idx = 0;
 
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -449,6 +522,7 @@ int main(int argc, char **argv) {
         else if (a == "--voice")       voice_idx = std::clamp(std::atoi(next_val().c_str()), 0, 7);
         else if (a == "--speed")       speed_pct = std::clamp(std::atoi(next_val().c_str()), 75, 200);
         else if (a == "--chapters")    chapters_spec = next_val();
+        else if (a == "--chapter")     chapter_idx = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--threads")     threads = std::max(1, std::atoi(next_val().c_str()));
         else if (a == "--quality")     quality = next_val();
         else if (a == "--out-dir")     out_dir = next_val();
@@ -508,6 +582,186 @@ int main(int argc, char **argv) {
                       << ",\"chunks\":" << chunks.size() << "}";
         }
         std::cout << "],\"total_chunks\":" << total_chunks << "}\n";
+        return 0;
+    }
+
+    if (cmd == "chapter") {
+        if (book_path.empty()) { std::fprintf(stderr, "Missing --book\n"); return 2; }
+        Book book;
+        if (!load_book(book_path, book)) {
+            std::fprintf(stderr, "Failed to load book: %s\n", book_path.c_str());
+            return 3;
+        }
+        if (book.chapters.empty()) { std::fprintf(stderr, "Book has no chapters\n"); return 3; }
+        int ci = std::clamp(chapter_idx, 0, (int)book.chapters.size() - 1);
+        ensure_chapter_loaded(book, ci);
+        const Chapter &ch = book.chapters[(size_t)ci];
+
+        uint64_t pron_hash = 0;
+        if (!pron_path.empty()) {
+            nano::NanoG2P g2p;
+            g2p.load_pronunciation_overrides(pron_path);
+            pron_hash = g2p.pronunciation_hash();
+        }
+        ProsodyParser parser;
+        auto chunks = parser.parse_chapter(ch, ci);
+        apply_fast_start_split(chunks, 0);
+
+        std::string bid = compute_rs97_book_id();
+        std::cout << "{\"ok\":true"
+                  << ",\"book_id\":\"" << bid << "\""
+                  << ",\"chapter_idx\":" << ci
+                  << ",\"chapter_title\":\"" << json_escape(ch.title) << "\""
+                  << ",\"total_chars\":" << ch.total_chars
+                  << ",\"pron_hash\":\"" << pron_hash << "\""
+                  << ",\"paragraphs\":[";
+        for (size_t i = 0; i < ch.paragraphs.size(); i++) {
+            const auto &p = ch.paragraphs[i];
+            if (i > 0) std::cout << ",";
+            std::cout << "{\"kind\":" << (int)p.kind
+                      << ",\"offset\":" << p.chapter_byte_offset
+                      << ",\"text\":\"" << json_escape(p.text) << "\"}";
+        }
+        std::cout << "],\"chunks\":[";
+        for (size_t i = 0; i < chunks.size(); i++) {
+            const auto &c = chunks[i];
+            std::string cf = cache_filename_for(c.text, voice_idx, speed_pct, pron_hash);
+            if (i > 0) std::cout << ",";
+            std::cout << "{\"index\":" << i
+                      << ",\"text\":\"" << json_escape(c.text) << "\""
+                      << ",\"offset\":" << c.text_offset
+                      << ",\"len\":" << c.text_length
+                      << ",\"pause_ms\":" << c.pause_after_ms
+                      << ",\"boundary\":" << (int)c.boundary
+                      << ",\"length_scale\":" << c.length_scale
+                      << ",\"cache_file\":\"" << cf << "\""
+                      << ",\"words\":[";
+            for (size_t wi = 0; wi < c.words.size(); wi++) {
+                const auto &w = c.words[wi];
+                if (wi > 0) std::cout << ",";
+                std::cout << "{\"w\":\"" << json_escape(w.word) << "\""
+                          << ",\"o\":" << w.chapter_byte_offset
+                          << ",\"l\":" << w.byte_len << "}";
+            }
+            std::cout << "]}";
+        }
+        std::cout << "]}\n";
+        return 0;
+    }
+
+    if (cmd == "serve") {
+        nano::NanoTtsEngine engine;
+        if (!engine.load(nm, nv, nu, ng)) {
+            std::fprintf(stderr, "Failed to load Kokoro Nano from %s\n", assets_dir.c_str());
+            return 4;
+        }
+        int pcnt = 0;
+        if (!pron_path.empty()) pcnt = engine.load_pronunciation_overrides(pron_path);
+        std::cout << "{\"ok\":true,\"ready\":true,\"pron_count\":" << pcnt
+                  << ",\"pron_hash\":\"" << engine.pronunciation_hash() << "\"}\n" << std::flush;
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (line == "QUIT") break;
+
+            std::vector<std::string> f;
+            size_t pos = 0;
+            while (true) {
+                size_t tab = line.find('\t', pos);
+                if (tab == std::string::npos) { f.push_back(line.substr(pos)); break; }
+                f.push_back(line.substr(pos, tab - pos));
+                pos = tab + 1;
+            }
+            if (f.empty()) continue;
+
+            if (f[0] == "RELOAD" && f.size() >= 2) {
+                int c = engine.load_pronunciation_overrides(f[1]);
+                std::cout << "{\"ok\":true,\"pron_count\":" << c
+                          << ",\"pron_hash\":\"" << engine.pronunciation_hash() << "\"}\n" << std::flush;
+                continue;
+            }
+
+            if (f[0] == "RENDER" && f.size() >= 11) {
+                /* RENDER \t voice \t speed \t quality \t boundary \t pause_ms \t len_scale \t n_words \t ttc_path \t wav_path \t text */
+                int v  = std::clamp(std::atoi(f[1].c_str()), 0, 7);
+                int sp = std::clamp(std::atoi(f[2].c_str()), 75, 200);
+                std::string q = f[3];
+                int bnd = std::atoi(f[4].c_str());
+                int pms = std::atoi(f[5].c_str());
+                float lsc = (float)std::atof(f[6].c_str());
+                if (lsc < 0.5f || lsc > 2.0f) lsc = 1.05f;
+                int nw = std::max(0, std::atoi(f[7].c_str()));
+                std::string ttc_p = f[8];
+                std::string wav_p = f[9];
+                std::string txt   = f[10];
+                for (size_t k = 11; k < f.size(); k++) { txt += " "; txt += f[k]; }
+
+                auto t0 = std::chrono::steady_clock::now();
+                std::vector<int16_t> pcm;
+                uint32_t sr = 24000;
+                std::vector<std::pair<uint32_t, uint32_t>> timings;
+                bool from_cache = false;
+
+                if (!ttc_p.empty() && load_ttc_file(ttc_p, pcm, sr, timings)) {
+                    if (nw == 0 || (int)timings.size() == nw) {
+                        from_cache = true;
+                    } else {
+                        pcm.clear();
+                        timings.clear();
+                    }
+                }
+
+                if (!from_cache) {
+                    engine.set_compute_mode(q == "fast" ? nano::NanoComputeMode::Q8_BLOCKS_D16_IO
+                                                        : nano::NanoComputeMode::D16_ALL);
+                    SpeechChunk chunk;
+                    chunk.text           = txt;
+                    chunk.boundary       = (BoundaryType)bnd;
+                    chunk.pause_after_ms = (uint32_t)std::max(0, pms);
+                    chunk.length_scale   = lsc;
+                    /* Populate dummy word entries so Kokoro word_end_ms maps 1:1 */
+                    std::istringstream iss(txt);
+                    std::string tok;
+                    while (iss >> tok) {
+                        WordSpanTiming wt;
+                        wt.word = tok;
+                        chunk.words.push_back(std::move(wt));
+                    }
+                    if (nw > 0 && (int)chunk.words.size() != nw) {
+                        chunk.words.resize((size_t)nw);
+                    }
+                    if (!synthesize_chunk_exact(engine, chunk, v, (float)sp / 100.0f, pcm) || pcm.empty()) {
+                        std::cout << "{\"ok\":false,\"error\":\"synthesis failed\"}\n" << std::flush;
+                        continue;
+                    }
+                    sr = 24000;
+                    timings.reserve(chunk.words.size());
+                    for (const auto &w : chunk.words) timings.push_back({w.start_ms, w.end_ms});
+                }
+
+                if (!write_wav(wav_p, pcm, sr)) {
+                    std::cout << "{\"ok\":false,\"error\":\"wav write failed\"}\n" << std::flush;
+                    continue;
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                int synth_ms = (int)std::chrono::duration<double, std::milli>(t1 - t0).count();
+                int dur_ms   = (int)((double)pcm.size() * 1000.0 / (double)std::max<uint32_t>(1, sr));
+
+                std::cout << "{\"ok\":true,\"from_cache\":" << (from_cache ? "true" : "false")
+                          << ",\"duration_ms\":" << dur_ms
+                          << ",\"synth_ms\":" << synth_ms
+                          << ",\"timings\":[";
+                for (size_t i = 0; i < timings.size(); i++) {
+                    if (i > 0) std::cout << ",";
+                    std::cout << "[" << timings[i].first << "," << timings[i].second << "]";
+                }
+                std::cout << "]}\n" << std::flush;
+                continue;
+            }
+            std::cout << "{\"ok\":false,\"error\":\"unknown command\"}\n" << std::flush;
+        }
         return 0;
     }
 

@@ -28,10 +28,23 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QDialog, QListWidget, QDialogButtonBox, QFrame
 )
 
-COMPANION_DIR = Path(__file__).resolve().parent
-REPO_DIR = COMPANION_DIR.parent
-CLI_BIN = COMPANION_DIR / "ereader-baker-cli"
-ASSETS_DIR = REPO_DIR / "assets" / "tts"
+from reader_widget import ReaderTabWidget
+
+IS_WINDOWS = (sys.platform == "win32")
+SUBPROC_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+
+if getattr(sys, "frozen", False):
+    BUNDLE_DIR = Path(sys.executable).resolve().parent
+    COMPANION_DIR = BUNDLE_DIR
+    REPO_DIR = BUNDLE_DIR
+    CLI_BIN = BUNDLE_DIR / ("ereader-baker-cli.exe" if IS_WINDOWS else "ereader-baker-cli")
+    ASSETS_DIR = BUNDLE_DIR / "assets" / "tts"
+else:
+    COMPANION_DIR = Path(__file__).resolve().parent
+    REPO_DIR = COMPANION_DIR.parent
+    CLI_BIN = COMPANION_DIR / ("ereader-baker-cli.exe" if IS_WINDOWS else "ereader-baker-cli")
+    ASSETS_DIR = REPO_DIR / "assets" / "tts"
+
 DEFAULT_PRON_PATH = COMPANION_DIR / "default_pronunciations.txt"
 WORK_DIR = Path.home() / ".ereader-plus-studio"
 LOCAL_PRON_PATH = WORK_DIR / "pronunciations.txt"
@@ -42,6 +55,7 @@ RS97_IP = "169.254.1.1"
 RS97_EBOOKS_DIR = "/media/RETROFW/ebooks"
 RS97_DATA_DIR = "/media/RETROFW/.ereader-plus"
 RS97_AUDIOBOOKS_DIR = f"{RS97_DATA_DIR}/audiobooks"
+RS97_GMENU_CONF = "/home/retrofw/apps/gmenu2x/gmenu2x.conf"
 
 VOICES = [
     (0, "Kokoro Heart (US) — Warm Female"),
@@ -109,6 +123,13 @@ def find_audio_player():
 
 
 def play_wav_async(wav_path: str):
+    if IS_WINDOWS:
+        try:
+            import winsound
+            winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return True
+        except Exception:
+            return False
     player = find_audio_player()
     if not player:
         return False
@@ -177,11 +198,13 @@ def ftp_connect(timeout=8.0) -> ftplib.FTP:
 def rs97_is_reachable() -> bool:
     """Fast ICMP ping check — avoids spamming RetroFW inetd/bftpd on port 21."""
     try:
+        cmd = ["ping", "-n", "1", "-w", "1000", RS97_IP] if IS_WINDOWS else ["ping", "-c", "1", "-W", "1", RS97_IP]
         r = subprocess.run(
-            ["ping", "-c", "1", "-W", "1", RS97_IP],
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=2.5,
+            creationflags=SUBPROC_FLAGS,
         )
         return r.returncode == 0
     except Exception:
@@ -252,7 +275,9 @@ class BakeWorker(QThread):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
                 bufsize=1,
+                creationflags=SUBPROC_FLAGS,
             )
             last_done = None
             for line in self._proc.stdout:
@@ -337,11 +362,23 @@ class SyncWorker(QThread):
             sent_bytes = 0
             for idx, p in enumerate(to_send):
                 if self._cancelled:
-                    ftp.quit()
+                    try: ftp.quit()
+                    except Exception: pass
                     self.failed.emit("Upload cancelled.")
                     return
-                with open(p, "rb") as f:
-                    ftp.storbinary(f"STOR {p.name}", f, blocksize=65536)
+                for attempt in range(3):
+                    try:
+                        with open(p, "rb") as f:
+                            ftp.storbinary(f"STOR {p.name}", f, blocksize=65536)
+                        break
+                    except Exception:
+                        if attempt == 2:
+                            raise
+                        try: ftp.close()
+                        except Exception: pass
+                        time.sleep(1.0)
+                        ftp = ftp_connect(timeout=25.0)
+                        ftp.cwd(remote_book_dir)
                 sent_bytes += p.stat().st_size
                 if idx % 5 == 0 or idx + 1 == len(to_send):
                     self.progress.emit(
@@ -619,9 +656,15 @@ QProgressBar::chunk {
 class EReaderStudioWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("E-Reader+ Studio — Kokoro Nano Audiobook Baker")
-        self.resize(1060, 740)
+        self.setWindowTitle("E-Reader+ Studio — Reader, Kokoro Nano Baker & RS-97 Sync")
+        self.resize(1120, 770)
         self.setAcceptDrops(True)
+
+        self.cli_bin = CLI_BIN
+        self.assets_dir = ASSETS_DIR
+        self.local_pron_path = LOCAL_PRON_PATH
+        self.work_dir = WORK_DIR
+        self.baked_root_dir = BAKED_ROOT_DIR
 
         self.current_book_path: Path = None
         self.current_book_info: dict = None
@@ -654,7 +697,7 @@ class EReaderStudioWindow(QMainWindow):
         lbl_title = QLabel("E-Reader+ Studio")
         lbl_title.setFont(QFont("DejaVu Sans", 16, QFont.Bold))
         lbl_title.setStyleSheet("color: #F2C382;")
-        lbl_sub = QLabel("Multi-Core Kokoro Nano Audiobook Baker • Pronunciation Studio • RS-97 Plus Sync")
+        lbl_sub = QLabel("Desktop Reader & Live Karaoke • Multi-Core Kokoro Nano Baker • Pronunciation Studio • RS-97 Plus Sync")
         lbl_sub.setStyleSheet("color: #9DA4B2; font-size: 12px;")
         title_box.addWidget(lbl_title)
         title_box.addWidget(lbl_sub)
@@ -676,8 +719,39 @@ class EReaderStudioWindow(QMainWindow):
         root.addWidget(self.tabs, 1)
 
         self.tabs.addTab(self._build_baker_tab(), "  Audiobook Baker  ")
+        self.reader_tab = ReaderTabWidget(self)
+        self.reader_tab.request_fix_pronunciation.connect(self._jump_to_fix_pronunciation)
+        self.reader_tab.request_audition_word.connect(
+            lambda w: self._audition_text(w, self.cmb_voice.currentData(), self.spn_speed.value())
+        )
+        self.tabs.addTab(self.reader_tab, "  Read & Listen  ")
         self.tabs.addTab(self._build_pron_tab(), "  Pronunciation Studio  ")
         self.tabs.addTab(self._build_device_tab(), "  RS-97 Plus Manager  ")
+
+    def closeEvent(self, event):
+        if hasattr(self, "reader_tab"):
+            self.reader_tab.shutdown()
+        super().closeEvent(event)
+
+    def check_reachable_now(self) -> bool:
+        return rs97_is_reachable()
+
+    def open_ftp(self, timeout=10.0) -> ftplib.FTP:
+        return ftp_connect(timeout=timeout)
+
+    def ensure_ftp_dir(self, ftp: ftplib.FTP, remote_dir: str):
+        ftp_ensure_dir(ftp, remote_dir)
+
+    def _jump_to_fix_pronunciation(self, word: str):
+        self.tabs.setCurrentIndex(2)
+        self.ed_p_word.setText(word)
+        existing = ""
+        for k, v in parse_pronunciations_file(LOCAL_PRON_PATH):
+            if k.lower() == word.lower():
+                existing = v
+                break
+        self.ed_p_val.setText(existing)
+        self.ed_p_val.setFocus()
 
     # ------------------------------------------------------------------
     # Tab 1: Audiobook Baker
@@ -751,7 +825,7 @@ class EReaderStudioWindow(QMainWindow):
         self.lbl_pron_badge = QLabel("Pronunciations: 0 overrides")
         self.lbl_pron_badge.setStyleSheet("color: #9CD6B5; font-weight: 600;")
         btn_edit_pron = QPushButton("Open Pronunciation Studio")
-        btn_edit_pron.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        btn_edit_pron.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
         self.chk_export_wav = QCheckBox("Also save standard .wav copy")
         r2.addWidget(self.lbl_pron_badge)
         r2.addWidget(btn_edit_pron)
@@ -975,6 +1049,34 @@ class EReaderStudioWindow(QMainWindow):
         self.lbl_dev_status = QLabel("Connect your RS-97 Plus via USB and click Refresh RS-97 Library.")
         self.lbl_dev_status.setStyleSheet("color: #A8B0BE;")
         lay.addWidget(self.lbl_dev_status)
+
+        # RS-97 Plus Power / Suspend Timeout Control (safe, explicit, reversible)
+        gb_pwr = QGroupBox("RS-97 Plus Suspend Timeout (GMenuNX+ gmenu2x.conf)")
+        p_lay = QHBoxLayout(gb_pwr)
+        self.lbl_suspend_cur = QLabel("Current: (click Read)")
+        self.lbl_suspend_cur.setStyleSheet("color: #E3B678; font-weight: 600;")
+        self.cmb_suspend = QComboBox()
+        for label, secs in [
+            ("Off — Never Suspend (0s)", 0),
+            ("30 seconds", 30),
+            ("60 seconds", 60),
+            ("120 seconds (2 min)", 120),
+            ("300 seconds (5 min)", 300),
+        ]:
+            self.cmb_suspend.addItem(label, secs)
+        btn_read_susp = QPushButton("Read Setting")
+        btn_read_susp.clicked.connect(self._read_rs97_suspend)
+        btn_apply_susp = QPushButton("Apply to RS-97")
+        btn_apply_susp.setObjectName("SyncBtn")
+        btn_apply_susp.clicked.connect(self._apply_rs97_suspend)
+        lbl_note = QLabel("GMenuNX+ already disables auto-poweroff while USB is plugged in; suspend changes apply on next menu restart.")
+        lbl_note.setStyleSheet("color: #8F99A8; font-size: 11.5px;")
+        p_lay.addWidget(self.lbl_suspend_cur)
+        p_lay.addWidget(self.cmb_suspend)
+        p_lay.addWidget(btn_read_susp)
+        p_lay.addWidget(btn_apply_susp)
+        p_lay.addWidget(lbl_note, 1)
+        lay.addWidget(gb_pwr)
         return w
 
     # ------------------------------------------------------------------
@@ -1025,7 +1127,9 @@ class EReaderStudioWindow(QMainWindow):
             [str(CLI_BIN)] + args,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
+            creationflags=SUBPROC_FLAGS,
         )
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or f"CLI error {res.returncode}")
@@ -1107,7 +1211,9 @@ class EReaderStudioWindow(QMainWindow):
         local_baked = BAKED_ROOT_DIR / info["book_id"]
         has_local = local_baked.exists() and any(local_baked.glob("*.ttc"))
         self.btn_sync.setEnabled(has_local)
-        self.lbl_status.setText(f"Loaded '{info['title']}'. Ready to bake!")
+        if hasattr(self, "reader_tab"):
+            self.reader_tab.set_book(path, info)
+        self.lbl_status.setText(f"Loaded '{info['title']}'. Ready to read or bake!")
 
     def _set_all_chapters(self, checked: bool):
         self.tbl_chapters.blockSignals(True)
@@ -1527,7 +1633,9 @@ class EReaderStudioWindow(QMainWindow):
         if not found:
             self.current_oov_rows.insert(0, {"word": w, "count": 0, "proper": True, "override": v, "ipa": v})
         self._populate_pron_table(self.current_oov_rows)
-        self.lbl_pron_status.setText(f"Saved override: {w} = {v}  (click 'Push to RS-97' to sync to handheld)")
+        if hasattr(self, "reader_tab"):
+            self.reader_tab.reload_pronunciations()
+        self.lbl_pron_status.setText(f"Saved override: {w} = {v}  (active immediately in Reader; click 'Push to RS-97' to sync)")
 
     def _delete_current_override(self):
         w = self.ed_p_word.text().strip()
@@ -1554,6 +1662,8 @@ class EReaderStudioWindow(QMainWindow):
             ftp.quit()
             LOCAL_PRON_PATH.write_bytes(buf.getvalue())
             self._load_saved_overrides_into_table()
+            if hasattr(self, "reader_tab"):
+                self.reader_tab.reload_pronunciations()
             self.lbl_pron_status.setText("Pulled pronunciations.txt from RS-97 Plus!")
         except Exception as e:
             QMessageBox.critical(self, "Pull Failed", str(e))
@@ -1681,6 +1791,61 @@ class EReaderStudioWindow(QMainWindow):
             QMessageBox.information(self, "Deleted", f"Removed {removed} baked audio file(s).")
         except Exception as e:
             QMessageBox.critical(self, "Delete Error", str(e))
+
+    def _read_rs97_suspend(self):
+        if not rs97_is_reachable():
+            QMessageBox.warning(self, "Not Connected", "Connect/wake your RS-97 Plus via USB first.")
+            return
+        try:
+            ftp = ftp_connect(timeout=8.0)
+            buf = io.BytesIO()
+            ftp.retrbinary(f"RETR {RS97_GMENU_CONF}", buf.write)
+            ftp.quit()
+            val = None
+            for line in buf.getvalue().decode("utf-8", errors="replace").splitlines():
+                if line.strip().startswith("backlightTimeout="):
+                    val = int(line.split("=", 1)[1].strip())
+                    break
+            if val is None:
+                self.lbl_suspend_cur.setText("Current: default (30s)")
+            else:
+                self.lbl_suspend_cur.setText(f"Current: {'Off (0s)' if val == 0 else f'{val}s'}")
+                for i in range(self.cmb_suspend.count()):
+                    if self.cmb_suspend.itemData(i) == val:
+                        self.cmb_suspend.setCurrentIndex(i)
+                        break
+        except Exception as e:
+            QMessageBox.critical(self, "Read Failed", f"Could not read {RS97_GMENU_CONF}:\n{e}")
+
+    def _apply_rs97_suspend(self):
+        if not rs97_is_reachable():
+            QMessageBox.warning(self, "Not Connected", "Connect/wake your RS-97 Plus via USB first.")
+            return
+        new_val = int(self.cmb_suspend.currentData())
+        try:
+            ftp = ftp_connect(timeout=10.0)
+            buf = io.BytesIO()
+            ftp.retrbinary(f"RETR {RS97_GMENU_CONF}", buf.write)
+            lines = buf.getvalue().decode("utf-8", errors="replace").splitlines()
+            updated = False
+            for i, ln in enumerate(lines):
+                if ln.strip().startswith("backlightTimeout="):
+                    lines[i] = f"backlightTimeout={new_val}"
+                    updated = True
+                    break
+            if not updated:
+                lines.append(f"backlightTimeout={new_val}")
+            out_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+            ftp.storbinary(f"STOR {RS97_GMENU_CONF}", io.BytesIO(out_bytes))
+            ftp.quit()
+            self.lbl_suspend_cur.setText(f"Current: {'Off (0s)' if new_val == 0 else f'{new_val}s'}")
+            QMessageBox.information(
+                self, "Suspend Timeout Updated",
+                f"Set backlightTimeout={new_val} in {RS97_GMENU_CONF}.\n"
+                "(Takes effect on next GMenuNX restart / reboot.)"
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Update Failed", str(e))
 
 
 def main():
