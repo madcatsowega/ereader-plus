@@ -657,7 +657,8 @@ class EReaderStudioWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("E-Reader+ Studio — Reader, Kokoro Nano Baker & RS-97 Sync")
-        self.resize(1120, 770)
+        self.setMinimumSize(780, 560)
+        self.resize(960, 680)
         self.setAcceptDrops(True)
 
         self.cli_bin = CLI_BIN
@@ -779,6 +780,7 @@ class EReaderStudioWindow(QMainWindow):
 
         self.lbl_book_meta = QLabel("Tip: Your RS-97 Plus book ID is matched automatically so baked audio plays with 0% CPU.")
         self.lbl_book_meta.setStyleSheet("color: #A8B0BE;")
+        self.lbl_book_meta.setWordWrap(True)
         b_lay.addWidget(self.lbl_book_meta)
         lay.addWidget(gb_book)
 
@@ -789,15 +791,17 @@ class EReaderStudioWindow(QMainWindow):
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Voice:"))
         self.cmb_voice = QComboBox()
+        self.cmb_voice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_voice.setMinimumContentsLength(16)
         for vid, vname in VOICES:
             self.cmb_voice.addItem(vname, vid)
         self.cmb_voice.setCurrentIndex(5)  # Default Emma UK!
-        btn_prev_voice = QPushButton("Preview Voice")
+        btn_prev_voice = QPushButton("Preview")
         btn_prev_voice.clicked.connect(self._preview_selected_voice)
 
         r1.addWidget(self.cmb_voice, 2)
         r1.addWidget(btn_prev_voice)
-        r1.addSpacing(12)
+        r1.addSpacing(6)
         r1.addWidget(QLabel("Speed:"))
         self.spn_speed = QSpinBox()
         self.spn_speed.setRange(75, 200)
@@ -806,15 +810,17 @@ class EReaderStudioWindow(QMainWindow):
         self.spn_speed.setSuffix("%")
         r1.addWidget(self.spn_speed)
 
-        r1.addSpacing(12)
+        r1.addSpacing(6)
         r1.addWidget(QLabel("Quality:"))
         self.cmb_quality = QComboBox()
-        self.cmb_quality.addItem("Studio 16-bit (Best)", "studio")
-        self.cmb_quality.addItem("Fast 8-bit (Handheld)", "fast")
+        self.cmb_quality.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_quality.setMinimumContentsLength(10)
+        self.cmb_quality.addItem("Studio 16-bit", "studio")
+        self.cmb_quality.addItem("Fast 8-bit", "fast")
         r1.addWidget(self.cmb_quality)
 
-        r1.addSpacing(12)
-        r1.addWidget(QLabel("CPU Cores:"))
+        r1.addSpacing(6)
+        r1.addWidget(QLabel("Cores:"))
         self.spn_threads = QSpinBox()
         self.spn_threads.setRange(1, max(1, os.cpu_count() or 4))
         self.spn_threads.setValue(max(1, os.cpu_count() or 4))
@@ -824,9 +830,9 @@ class EReaderStudioWindow(QMainWindow):
         r2 = QHBoxLayout()
         self.lbl_pron_badge = QLabel("Pronunciations: 0 overrides")
         self.lbl_pron_badge.setStyleSheet("color: #9CD6B5; font-weight: 600;")
-        btn_edit_pron = QPushButton("Open Pronunciation Studio")
+        btn_edit_pron = QPushButton("Edit Pronunciations")
         btn_edit_pron.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
-        self.chk_export_wav = QCheckBox("Also save standard .wav copy")
+        self.chk_export_wav = QCheckBox("Also save .wav")
         r2.addWidget(self.lbl_pron_badge)
         r2.addWidget(btn_edit_pron)
         r2.addStretch()
@@ -892,6 +898,7 @@ class EReaderStudioWindow(QMainWindow):
 
         self.lbl_status = QLabel("Ready. Load an e-book to begin.")
         self.lbl_status.setStyleSheet("color: #B4BCC8;")
+        self.lbl_status.setWordWrap(True)
         lay.addWidget(self.lbl_status)
 
         return w
@@ -905,11 +912,11 @@ class EReaderStudioWindow(QMainWindow):
         lay.setSpacing(8)
 
         top = QHBoxLayout()
-        btn_scan = QPushButton("Scan Loaded Book for Unfamiliar Names")
+        btn_scan = QPushButton("Scan Book Names")
         btn_scan.setObjectName("PrimaryBtn")
         btn_scan.clicked.connect(self._scan_book_oov)
 
-        btn_show_saved = QPushButton("Show All Saved Overrides")
+        btn_show_saved = QPushButton("All Overrides")
         btn_show_saved.clicked.connect(self._load_saved_overrides_into_table)
 
         self.ed_pron_filter = QLineEdit()
@@ -987,14 +994,16 @@ class EReaderStudioWindow(QMainWindow):
         e_lay.addLayout(r2)
 
         cheat = QLabel(
-            "Kokoro IPA guide:  A=ay  I=eye  O=oh  W=ow  Y=oy  ɑ=ah  æ=cat  ɔ=aw  ɛ=eh  ɪ=ih  i=ee  u=oo  "
+            "Kokoro IPA:  A=ay  I=eye  O=oh  W=ow  Y=oy  ɑ=ah  æ=cat  ɔ=aw  ɛ=eh  ɪ=ih  i=ee  u=oo  "
             "ʌ=uh  ə=schwa  ɜ=er  ʒ=zh  ʃ=sh  ʧ=ch  ʤ=j  θ=th  ɹ=r  ˈ=stress  ː=long"
         )
         cheat.setStyleSheet("color: #8F99A8; font-size: 11.5px;")
+        cheat.setWordWrap(True)
         e_lay.addWidget(cheat)
 
         self.lbl_pron_status = QLabel(f"Local dictionary: {LOCAL_PRON_PATH}")
         self.lbl_pron_status.setStyleSheet("color: #9CD6B5;")
+        self.lbl_pron_status.setWordWrap(True)
         e_lay.addWidget(self.lbl_pron_status)
 
         lay.addWidget(gb_ed)
@@ -1010,18 +1019,18 @@ class EReaderStudioWindow(QMainWindow):
         lay.setSpacing(8)
 
         bar = QHBoxLayout()
-        btn_ref = QPushButton("Refresh RS-97 Library")
+        btn_ref = QPushButton("Refresh")
         btn_ref.setObjectName("PrimaryBtn")
         btn_ref.clicked.connect(self._refresh_device_library)
 
-        btn_up_epub = QPushButton("Upload E-Book(s) to RS-97...")
+        btn_up_epub = QPushButton("Upload E-Books...")
         btn_up_epub.setObjectName("SyncBtn")
         btn_up_epub.clicked.connect(self._upload_ebooks_to_device)
 
-        btn_pull_bake = QPushButton("Load Selected Book into Baker")
+        btn_pull_bake = QPushButton("Open in Baker & Reader")
         btn_pull_bake.clicked.connect(self._load_selected_device_book)
 
-        btn_del_baked = QPushButton("Delete Baked Audio on SD")
+        btn_del_baked = QPushButton("Delete Baked Audio")
         btn_del_baked.setObjectName("DangerBtn")
         btn_del_baked.clicked.connect(self._delete_selected_device_baked)
 
@@ -1048,11 +1057,13 @@ class EReaderStudioWindow(QMainWindow):
 
         self.lbl_dev_status = QLabel("Connect your RS-97 Plus via USB and click Refresh RS-97 Library.")
         self.lbl_dev_status.setStyleSheet("color: #A8B0BE;")
+        self.lbl_dev_status.setWordWrap(True)
         lay.addWidget(self.lbl_dev_status)
 
         # RS-97 Plus Power / Suspend Timeout Control (safe, explicit, reversible)
         gb_pwr = QGroupBox("RS-97 Plus Suspend Timeout (GMenuNX+ gmenu2x.conf)")
-        p_lay = QHBoxLayout(gb_pwr)
+        pv_lay = QVBoxLayout(gb_pwr)
+        p_lay = QHBoxLayout()
         self.lbl_suspend_cur = QLabel("Current: (click Read)")
         self.lbl_suspend_cur.setStyleSheet("color: #E3B678; font-weight: 600;")
         self.cmb_suspend = QComboBox()
@@ -1069,13 +1080,16 @@ class EReaderStudioWindow(QMainWindow):
         btn_apply_susp = QPushButton("Apply to RS-97")
         btn_apply_susp.setObjectName("SyncBtn")
         btn_apply_susp.clicked.connect(self._apply_rs97_suspend)
-        lbl_note = QLabel("GMenuNX+ already disables auto-poweroff while USB is plugged in; suspend changes apply on next menu restart.")
-        lbl_note.setStyleSheet("color: #8F99A8; font-size: 11.5px;")
         p_lay.addWidget(self.lbl_suspend_cur)
         p_lay.addWidget(self.cmb_suspend)
         p_lay.addWidget(btn_read_susp)
         p_lay.addWidget(btn_apply_susp)
-        p_lay.addWidget(lbl_note, 1)
+        p_lay.addStretch()
+        pv_lay.addLayout(p_lay)
+        lbl_note = QLabel("GMenuNX+ already disables auto-poweroff while USB is plugged in; suspend changes apply on next menu restart.")
+        lbl_note.setStyleSheet("color: #8F99A8; font-size: 11.5px;")
+        lbl_note.setWordWrap(True)
+        pv_lay.addWidget(lbl_note)
         lay.addWidget(gb_pwr)
         return w
 

@@ -506,11 +506,13 @@ class ReaderTabWidget(QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
-        # Top Reading & Sync Toolbar
+        # Top Reading & Sync Toolbars (2 compact rows so laptop screens never clip!)
         bar1 = QHBoxLayout()
         self.btn_prev_ch = QPushButton("◀ Prev")
         self.btn_prev_ch.clicked.connect(lambda: self.load_chapter(self.chapter_idx - 1))
         self.cmb_chapter = QComboBox()
+        self.cmb_chapter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_chapter.setMinimumContentsLength(18)
         self.cmb_chapter.currentIndexChanged.connect(self._on_chapter_combo)
         self.btn_next_ch = QPushButton("Next ▶")
         self.btn_next_ch.clicked.connect(lambda: self.load_chapter(self.chapter_idx + 1))
@@ -527,27 +529,28 @@ class ReaderTabWidget(QWidget):
         bar1.addWidget(self.cmb_theme)
 
         btn_f_dec = QPushButton("A-")
-        btn_f_dec.setFixedWidth(38)
+        btn_f_dec.setFixedWidth(36)
         btn_f_dec.clicked.connect(lambda: self._change_font_size(-2))
         btn_f_inc = QPushButton("A+")
-        btn_f_inc.setFixedWidth(38)
+        btn_f_inc.setFixedWidth(36)
         btn_f_inc.clicked.connect(lambda: self._change_font_size(2))
         bar1.addWidget(btn_f_dec)
         bar1.addWidget(btn_f_inc)
+        root.addLayout(bar1)
 
+        bar1b = QHBoxLayout()
         btn_hl = QPushButton("★ Highlight")
         btn_hl.clicked.connect(self._highlight_selection)
-        bar1.addWidget(btn_hl)
-
-        bar1.addSpacing(8)
+        bar1b.addWidget(btn_hl)
+        bar1b.addStretch()
         self.btn_pull_pos = QPushButton("↓ Pull RS-97 Progress")
         self.btn_pull_pos.clicked.connect(self.pull_state_from_rs97)
         self.btn_push_pos = QPushButton("↑ Push to RS-97")
         self.btn_push_pos.setObjectName("SyncBtn")
         self.btn_push_pos.clicked.connect(self.push_state_to_rs97)
-        bar1.addWidget(self.btn_pull_pos)
-        bar1.addWidget(self.btn_push_pos)
-        root.addLayout(bar1)
+        bar1b.addWidget(self.btn_pull_pos)
+        bar1b.addWidget(self.btn_push_pos)
+        root.addLayout(bar1b)
 
         # Reading Canvas
         self.viewer = QTextEdit()
@@ -581,6 +584,7 @@ class ReaderTabWidget(QWidget):
 
         self.lbl_audio_badge = QLabel("Idle — double-click any sentence to listen")
         self.lbl_audio_badge.setStyleSheet("color: #A8B0BE; font-weight: 600;")
+        self.lbl_audio_badge.setWordWrap(True)
 
         bar2.addWidget(self.btn_play)
         bar2.addWidget(self.btn_stop)
