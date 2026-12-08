@@ -147,7 +147,7 @@ public:
     const char *backend_name() const;
     static const char *voice_name(int voice_idx);
     static const char *voice_desc(int voice_idx);
-    static int voice_count() { return 10; }
+    static int voice_count() { return 8; }
 
     /* Poll current active word/sentence highlight for UI sync + auto-page-turn */
     ActiveSpeechHighlight get_active_highlight() const;

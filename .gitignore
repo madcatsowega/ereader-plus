@@ -7,12 +7,14 @@ tts_assets/
 # Local test e-books
 books/
 
-# Legacy/experimental unused model binaries (only active OPK assets are tracked)
+# Legacy/experimental unused model binaries (only active Kokoro Nano OPK assets are tracked)
 assets/tts/cmu_en.g2p
 assets/tts/kitten_pico_en.k2p
+assets/tts/microvoca_en.tv8
 assets/tts/tiny_cmu.g2p
 assets/tts/tinytts_en.t16
 assets/tts/tinyvoca_en.tv8
+assets/tts/voca_lex.bin
 
 # Editor / OS clutter
 *.swp

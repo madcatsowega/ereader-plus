@@ -137,7 +137,7 @@ void LibraryManager::load_config(ReaderConfig &cfg) const {
         else if (k == "orientation") cfg.orientation = (Orientation)std::max(0, std::min(2, v));
         else if (k == "swap_lr")     cfg.swap_lr_portrait = (v != 0);
         else if (k == "footer_mode") cfg.footer_mode = (FooterMode)std::max(0, std::min((int)FooterMode::COUNT - 1, v));
-        else if (k == "tts_voice")   cfg.tts_voice_idx = std::max(0, std::min(9, v));
+        else if (k == "tts_voice")   cfg.tts_voice_idx = std::max(0, std::min(7, v));
         else if (k == "tts_speed")   cfg.tts_speed_pct = std::max(75, std::min(200, v));
         else if (k == "tts_word_hl") cfg.tts_word_hl = (v != 0);
         else if (k == "tts_sleep")   cfg.tts_sleep_min = v;

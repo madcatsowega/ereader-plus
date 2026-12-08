@@ -1019,6 +1019,7 @@ struct App {
                 if (load_book_resource(book, im.href, raw)) {
                     DecodedImage dec;
                     if (Gfx::decode_image_bytes(raw, dec, 480)) {
+                        if (inline_img_cache.size() >= 8) inline_img_cache.clear();
                         it = inline_img_cache.emplace(im.href, std::move(dec)).first;
                     }
                 }

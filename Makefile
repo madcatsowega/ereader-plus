@@ -6,7 +6,7 @@
 #
 
 APP       := ereader-plus
-VERSION   := 0.7.0
+VERSION   := 0.7.1
 
 SDK_DIR   ?= /home/sean/retrofw-dev/sdk-2.3
 SYSROOT   ?= $(SDK_DIR)/mipsel-RetroFW-linux-uclibc/sysroot
@@ -26,15 +26,9 @@ SRCS      := $(SRC_DIR)/main.cpp \
              $(SRC_DIR)/library.cpp \
              $(SRC_DIR)/dictionary.cpp \
              $(SRC_DIR)/prosody.cpp \
-             $(SRC_DIR)/tiny_g2p.cpp \
-             $(SRC_DIR)/tts_tiny.cpp \
-             $(SRC_DIR)/voca_g2p.cpp \
-             $(SRC_DIR)/tts_voca.cpp \
              $(SRC_DIR)/nano_g2p.cpp \
              $(SRC_DIR)/tts_nano.cpp \
              $(SRC_DIR)/tiny_aux_host.cpp \
-             $(SRC_DIR)/kitten_g2p.cpp \
-             $(SRC_DIR)/tts_kitten.cpp \
              $(SRC_DIR)/tts_engine.cpp
 
 OBJS      := $(patsubst $(SRC_DIR)/%.cpp,build/mips/%.o,$(SRCS)) \
@@ -45,7 +39,7 @@ CXXFLAGS_TARGET := -std=c++17 -Wall -Wextra -Wno-unused-parameter \
                    -O3 -mips32 -mhard-float -mno-mips16 \
                    -fomit-frame-pointer -fno-stack-protector -ffast-math \
                    -MMD -MP \
-                   -DRETROFW=1 -DVERSION=\"$(VERSION)\" \
+                   -DRETROFW=1 -DEREADER_NANO_ONLY=1 -DVERSION=\"$(VERSION)\" \
                    -I$(SRC_DIR) \
                    -I$(AUX_DIR)/include \
                    -I$(AUX_DIR)/lib \
@@ -90,8 +84,7 @@ opk: build/mips/$(APP)
 	cp opk/icon.png build/opk-root/
 	cp assets/fonts/* build/opk-root/assets/fonts/
 	cp assets/tts/nano_edge.ne8 assets/tts/nano_voices.bin \
-	   assets/tts/nano_lex_us.bin assets/tts/nano_lex_gb.bin \
-	   assets/tts/microvoca_en.tv8 assets/tts/voca_lex.bin build/opk-root/assets/tts/
+	   assets/tts/nano_lex_us.bin assets/tts/nano_lex_gb.bin build/opk-root/assets/tts/
 	mksquashfs build/opk-root build/$(APP).opk -all-root -noappend -no-exports -no-xattrs -comp gzip
 	@echo "OPK ready: build/$(APP).opk"
 	@ls -lh build/$(APP).opk

@@ -1,9 +1,6 @@
 #include "tts_engine.h"
-#include "tts_tiny.h"
-#include "tts_voca.h"
 #include "tts_nano.h"
 #include "tiny_aux_host.h"
-#include "tts_kitten.h"
 
 #include <SDL.h>
 #include <algorithm>
@@ -19,48 +16,27 @@
 namespace ereader {
 
 /* =========================================================================
- * Unified Quad-Engine Neural Backend (shared 333 MHz AUX Q8MAC coprocessor):
- *   voice 0 = Kokoro Heart (US)     (NanoEdgeTTS af_heart,    3.27M, 24 kHz, Flagship US F)
- *   voice 1 = Kokoro George (UK)    (NanoEdgeTTS bm_george,   3.27M, 24 kHz, Classic UK M)
- *   voice 2 = Kokoro Bella (US)     (NanoEdgeTTS af_bella,    3.27M, 24 kHz, Expressive US F)
- *   voice 3 = Kokoro Michael (US)   (NanoEdgeTTS am_michael,  3.27M, 24 kHz, Smooth US M)
- *   voice 4 = Kokoro Fenrir (US)    (NanoEdgeTTS am_fenrir,   3.27M, 24 kHz, Deep Baritone US M)
- *   voice 5 = Kokoro Emma (UK)      (NanoEdgeTTS bf_emma,     3.27M, 24 kHz, Refined UK F)
- *   voice 6 = Kokoro Isabella (UK)  (NanoEdgeTTS bf_isabella, 3.27M, 24 kHz, Warm UK F)
- *   voice 7 = Kokoro Lewis (UK)     (NanoEdgeTTS bm_lewis,    3.27M, 24 kHz, Crisp UK M)
- *   voice 8 = Micro Story F         (Micro-Voca sf1,          2.29M, 24 kHz, Classic Fast F)
- *   voice 9 = Micro Story M         (Micro-Voca sm3,          2.29M, 24 kHz, Classic Fast M)
+ * Flagship Kokoro Nano Dual-Core Neural Backend (330 MHz AUX Q8+D16):
+ *   voice 0 = Kokoro Heart (US)     (af_heart,    3.27M, 24 kHz, Warm US F)
+ *   voice 1 = Kokoro George (UK)    (bm_george,   3.27M, 24 kHz, Classic UK M)
+ *   voice 2 = Kokoro Bella (US)     (af_bella,    3.27M, 24 kHz, Expressive US F)
+ *   voice 3 = Kokoro Michael (US)   (am_michael,  3.27M, 24 kHz, Smooth US M)
+ *   voice 4 = Kokoro Fenrir (US)    (am_fenrir,   3.27M, 24 kHz, Deep Baritone US M)
+ *   voice 5 = Kokoro Emma (UK)      (bf_emma,     3.27M, 24 kHz, Refined UK F)
+ *   voice 6 = Kokoro Isabella (UK)  (bf_isabella, 3.27M, 24 kHz, Warm UK F)
+ *   voice 7 = Kokoro Lewis (UK)     (bm_lewis,    3.27M, 24 kHz, Crisp UK M)
  * ========================================================================= */
 
 class HybridNeuralBackend : public ITtsBackend {
 public:
     bool configure(const std::string &nano_model, const std::string &nano_voices,
-                   const std::string &nano_lex_us, const std::string &nano_lex_gb,
-                   const std::string &micro_model, const std::string &voca_model,
-                   const std::string &voca_lex,
-                   const std::string &tiny_model, const std::string &tiny_g2p) {
+                   const std::string &nano_lex_us, const std::string &nano_lex_gb) {
         nano_model_  = nano_model;
         nano_voices_ = nano_voices;
         nano_lex_us_ = nano_lex_us;
         nano_lex_gb_ = nano_lex_gb;
-        micro_model_ = micro_model;
-        voca_model_  = voca_model;
-        voca_lex_    = voca_lex;
-        tiny_model_  = tiny_model;
-        tiny_g2p_    = tiny_g2p;
-
-        /* Preload flagship NanoEdgeTTS (Kokoro) first; fallback Micro-Voca -> Tiny-Voca -> TinyTTS */
         if (!nano_model_.empty() && !nano_voices_.empty() && !nano_lex_us_.empty()) {
-            if (ensure_nano_ready()) return true;
-        }
-        if (!micro_model_.empty() && !voca_lex_.empty()) {
-            if (ensure_micro_ready()) return true;
-        }
-        if (!voca_model_.empty() && !voca_lex_.empty()) {
-            if (ensure_voca_ready()) return true;
-        }
-        if (!tiny_model_.empty() && !tiny_g2p_.empty()) {
-            if (ensure_tiny_ready()) return true;
+            return ensure_nano_ready();
         }
         return false;
     }
@@ -69,25 +45,11 @@ public:
 
     TtsBackendKind kind() const override { return TtsBackendKind::HYBRID_DUALCORE; }
     const char *name() const override {
-        if (active_aux_owner_ == 4) {
-            return aux_.is_ready() ? "Kokoro Nano Dual-Core (MXU+AUX)" : "Kokoro Nano Neural (MXU)";
-        }
-        if (active_aux_owner_ == 1) {
-            return aux_.is_ready() ? "Micro-Voca Dual-Core (MXU+AUX)" : "Micro-Voca Neural (MXU)";
-        }
-        if (active_aux_owner_ == 2) {
-            return aux_.is_ready() ? "Tiny-Voca Dual-Core (MXU+AUX)" : "Tiny-Voca Neural (MXU)";
-        }
-        return aux_.is_ready() ? "TinyTTS Dual-Core (MXU+AUX)" : "TinyTTS Neural (MXU)";
+        return aux_.is_ready() ? "Kokoro Nano Dual-Core (MXU+AUX)" : "Kokoro Nano Neural (MXU)";
     }
-    int sample_rate() const override {
-        return (!nano_model_.empty() || !micro_model_.empty() || !voca_model_.empty()) ? 24000 : 22050;
-    }
+    int sample_rate() const override { return 24000; }
     int last_sample_rate() const override { return last_sr_; }
-    bool is_neural_ready() const override {
-        return nano_engine_.is_loaded() || micro_engine_.is_loaded() ||
-               voca_engine_.is_loaded() || tiny_engine_.is_loaded();
-    }
+    bool is_neural_ready() const override { return nano_engine_.is_loaded(); }
 
     bool synthesize(SpeechChunk &chunk,
                     int voice_idx,
@@ -95,162 +57,49 @@ public:
                     std::vector<int16_t> &out_pcm) override {
         out_pcm.clear();
         if (chunk.text.empty()) return false;
+        if (!ensure_nano_ready()) return false;
 
-        int mode = 4; /* 4 = nano-edge (Kokoro), 0 = micro-voca, 1 = tiny-voca, 2 = tinytts */
-        if (voice_idx <= 7) mode = 4;
-        else mode = 0;
+        /* Map UI voice index 0..7 to NV01 pack index (put bm_george UK M right at slot 1!) */
+        static const int kNanoVoiceMap[8] = { 0, 6, 1, 2, 3, 4, 5, 7 };
+        int nv = (voice_idx >= 0 && voice_idx < 8) ? kNanoVoiceMap[voice_idx] : 0;
+        float eff_speed = std::clamp(speed_mult / std::max(0.88f, chunk.length_scale / 1.05f), 0.65f, 1.85f);
 
-        if (mode == 4 && (nano_model_.empty() || nano_voices_.empty() || nano_lex_us_.empty())) mode = 0;
-        if (mode == 0 && (micro_model_.empty() || voca_lex_.empty())) mode = 1;
-        if (mode == 1 && (voca_model_.empty()  || voca_lex_.empty())) mode = 2;
-        if (mode == 2 && (tiny_model_.empty()  || tiny_g2p_.empty())) {
-            mode = (!nano_model_.empty() && !nano_voices_.empty()) ? 4
-                 : (!micro_model_.empty() && !voca_lex_.empty()) ? 0 : 1;
-        }
-
-        if (mode == 4) {
-            if (!ensure_nano_ready()) return false;
-            /* Map UI voice index 0..7 to NV01 pack index (put bm_george UK M right at slot 1!) */
-            static const int kNanoVoiceMap[8] = { 0, 6, 1, 2, 3, 4, 5, 7 };
-            int nv = (voice_idx >= 0 && voice_idx < 8) ? kNanoVoiceMap[voice_idx] : 0;
-            float eff_speed = std::clamp(speed_mult / std::max(0.88f, chunk.length_scale / 1.05f), 0.65f, 1.85f);
-
-            nano::NanoSynthResult res;
-            if (!nano_engine_.synthesize(chunk.text, nv, eff_speed, res, 0) || res.pcm.empty()) {
-                return false;
-            }
-            out_pcm = std::move(res.pcm);
-            int sr = res.sample_rate;
-            last_sr_ = sr;
-
-            uint32_t speech_ms = (uint32_t)(((uint64_t)out_pcm.size() * 1000ULL) / (uint64_t)std::max(1, sr));
-            if (!chunk.words.empty()) {
-                if (res.word_end_ms.size() == chunk.words.size()) {
-                    uint32_t prev_end = 0;
-                    for (size_t i = 0; i < chunk.words.size(); i++) {
-                        chunk.words[i].start_ms = prev_end;
-                        chunk.words[i].end_ms   = res.word_end_ms[i];
-                        prev_end = res.word_end_ms[i];
-                    }
-                } else {
-                    ProsodyParser::populate_estimated_word_timings(chunk, speech_ms);
-                }
-            }
-
-            uint32_t lead_keep = (chunk.boundary == BoundaryType::MID_PHRASE_WRAP) ? 10 : 22;
-            uint32_t trimmed_ms = ProsodyParser::trim_leading_silence(out_pcm, sr, 60, (int)lead_keep);
-            if (trimmed_ms > 0) {
-                for (auto &w : chunk.words) {
-                    w.start_ms = (w.start_ms > trimmed_ms) ? (w.start_ms - trimmed_ms) : 0;
-                    w.end_ms   = (w.end_ms   > trimmed_ms) ? (w.end_ms   - trimmed_ms) : 0;
-                }
-            }
-            int tail_keep = (chunk.boundary == BoundaryType::MID_PHRASE_WRAP) ? 10
-                          : (chunk.boundary == BoundaryType::CLAUSE_COMMA) ? 18 : 28;
-            ProsodyParser::trim_vocoder_tail(out_pcm, sr, 60, tail_keep);
-            ProsodyParser::apply_cosine_edges(out_pcm, sr, 6);
-            ProsodyParser::append_silence(out_pcm, sr, chunk.pause_after_ms);
-            return true;
-        }
-
-        if (mode == 0 || mode == 1) {
-            voca::TinyVocaEngine *eng = nullptr;
-            int spk = 0;
-            if (mode == 0) {
-                if (!ensure_micro_ready()) return false;
-                eng = &micro_engine_;
-                /* micro-voca speakers: 4=sf1 (Story F), 5=sm3 (Story M) */
-                spk = (voice_idx == 9) ? 5 : 4;
-            } else {
-                if (!ensure_voca_ready()) return false;
-                eng = &voca_engine_;
-                spk = (voice_idx == 9) ? 1 : 0;
-            }
-
-            float eff_speed = std::clamp(speed_mult / std::max(0.85f, chunk.length_scale / 1.08f), 0.65f, 1.85f);
-            int sr = 24000;
-            std::vector<voca::VocaWordTiming> v_words;
-            voca::VocaPerf perf;
-            if (!eng->synthesize(chunk.text, spk, eff_speed, out_pcm, sr, v_words, &perf) || out_pcm.empty()) {
-                return false;
-            }
-            last_sr_ = sr;
-            uint32_t speech_ms = (uint32_t)(((uint64_t)out_pcm.size() * 1000ULL) / (uint64_t)std::max(1, sr));
-            if (!chunk.words.empty()) {
-                if (v_words.size() == chunk.words.size()) {
-                    for (size_t i = 0; i < chunk.words.size(); i++) {
-                        chunk.words[i].start_ms = (uint32_t)(((uint64_t)v_words[i].start_sample * 1000ULL) / (uint64_t)sr);
-                        chunk.words[i].end_ms   = (uint32_t)(((uint64_t)v_words[i].end_sample   * 1000ULL) / (uint64_t)sr);
-                    }
-                } else if (!v_words.empty()) {
-                    uint32_t t0_ms = (uint32_t)(((uint64_t)v_words.front().start_sample * 1000ULL) / (uint64_t)sr);
-                    uint32_t t1_ms = (uint32_t)(((uint64_t)v_words.back().end_sample    * 1000ULL) / (uint64_t)sr);
-                    uint32_t span_ms = (t1_ms > t0_ms) ? (t1_ms - t0_ms) : speech_ms;
-                    ProsodyParser::populate_estimated_word_timings(chunk, span_ms);
-                    for (auto &w : chunk.words) { w.start_ms += t0_ms; w.end_ms += t0_ms; }
-                } else {
-                    ProsodyParser::populate_estimated_word_timings(chunk, speech_ms);
-                }
-            }
-            /* Trim Micro-Voca's ~210 ms leading TOK_BOS silence so mid-sentence clauses flow seamlessly! */
-            uint32_t lead_keep = (chunk.boundary == BoundaryType::MID_PHRASE_WRAP) ? 10 : 22;
-            uint32_t trimmed_ms = ProsodyParser::trim_leading_silence(out_pcm, sr, 60, (int)lead_keep);
-            if (trimmed_ms > 0) {
-                for (auto &w : chunk.words) {
-                    w.start_ms = (w.start_ms > trimmed_ms) ? (w.start_ms - trimmed_ms) : 0;
-                    w.end_ms   = (w.end_ms   > trimmed_ms) ? (w.end_ms   - trimmed_ms) : 0;
-                }
-            }
-            int tail_keep = (chunk.boundary == BoundaryType::MID_PHRASE_WRAP) ? 10
-                          : (chunk.boundary == BoundaryType::CLAUSE_COMMA) ? 18 : 28;
-            ProsodyParser::trim_vocoder_tail(out_pcm, sr, 60, tail_keep);
-            ProsodyParser::apply_cosine_edges(out_pcm, sr, 6);
-            ProsodyParser::append_silence(out_pcm, sr, chunk.pause_after_ms);
-            return true;
-        }
-
-        /* TinyTTS 1.22M Dual-Core path (voice 5) */
-        if (!ensure_tiny_ready()) return false;
-        float eff_speed = std::clamp(speed_mult / std::max(0.85f, chunk.length_scale / 1.08f), 0.65f, 1.85f);
-
-        int sr = 22050;
-        std::vector<tiny::TinyWordTiming> t_words;
-        tiny::SynthTimings perf;
-        if (!tiny_engine_.synthesize(chunk.text, eff_speed, out_pcm, sr, t_words, true, &perf) || out_pcm.empty()) {
+        nano::NanoSynthResult res;
+        if (!nano_engine_.synthesize(chunk.text, nv, eff_speed, res, 0) || res.pcm.empty()) {
             return false;
         }
+        out_pcm = std::move(res.pcm);
+        int sr = res.sample_rate;
         last_sr_ = sr;
 
         uint32_t speech_ms = (uint32_t)(((uint64_t)out_pcm.size() * 1000ULL) / (uint64_t)std::max(1, sr));
         if (!chunk.words.empty()) {
-            if (t_words.size() == chunk.words.size()) {
+            if (res.word_end_ms.size() == chunk.words.size()) {
+                uint32_t prev_end = 0;
                 for (size_t i = 0; i < chunk.words.size(); i++) {
-                    chunk.words[i].start_ms = (uint32_t)(((uint64_t)t_words[i].start_sample * 1000ULL) / (uint64_t)sr);
-                    chunk.words[i].end_ms   = (uint32_t)(((uint64_t)t_words[i].end_sample   * 1000ULL) / (uint64_t)sr);
+                    chunk.words[i].start_ms = prev_end;
+                    chunk.words[i].end_ms   = res.word_end_ms[i];
+                    prev_end = res.word_end_ms[i];
                 }
-            } else if (!t_words.empty()) {
-                uint32_t t0_ms = (uint32_t)(((uint64_t)t_words.front().start_sample * 1000ULL) / (uint64_t)sr);
-                uint32_t t1_ms = (uint32_t)(((uint64_t)t_words.back().end_sample    * 1000ULL) / (uint64_t)sr);
-                uint32_t span_ms = (t1_ms > t0_ms) ? (t1_ms - t0_ms) : speech_ms;
-                ProsodyParser::populate_estimated_word_timings(chunk, span_ms);
-                for (auto &w : chunk.words) { w.start_ms += t0_ms; w.end_ms += t0_ms; }
             } else {
                 ProsodyParser::populate_estimated_word_timings(chunk, speech_ms);
             }
         }
 
-        ProsodyParser::trim_vocoder_tail(out_pcm, sr, 70, 18);
+        uint32_t lead_keep = (chunk.boundary == BoundaryType::MID_PHRASE_WRAP) ? 10 : 22;
+        uint32_t trimmed_ms = ProsodyParser::trim_leading_silence(out_pcm, sr, 60, (int)lead_keep);
+        if (trimmed_ms > 0) {
+            for (auto &w : chunk.words) {
+                w.start_ms = (w.start_ms > trimmed_ms) ? (w.start_ms - trimmed_ms) : 0;
+                w.end_ms   = (w.end_ms   > trimmed_ms) ? (w.end_ms   - trimmed_ms) : 0;
+            }
+        }
+        int tail_keep = (chunk.boundary == BoundaryType::MID_PHRASE_WRAP) ? 10
+                      : (chunk.boundary == BoundaryType::CLAUSE_COMMA) ? 18 : 28;
+        ProsodyParser::trim_vocoder_tail(out_pcm, sr, 60, tail_keep);
         ProsodyParser::apply_cosine_edges(out_pcm, sr, 6);
         ProsodyParser::append_silence(out_pcm, sr, chunk.pause_after_ms);
         return true;
-    }
-
-    bool is_lexicon_ready() {
-        if (!nano_engine_.is_loaded() && !nano_model_.empty() && !nano_voices_.empty() && !nano_lex_us_.empty()) {
-            /* Fast G2P-only path? We can reuse full load or light NanoG2P; full load is cached once! */
-            return ensure_nano_ready();
-        }
-        return nano_engine_.is_loaded();
     }
 
     const nano::NanoTtsEngine &nano_engine() const { return nano_engine_; }
@@ -271,7 +120,6 @@ public:
             cnt = nano_engine_.load_pronunciation_overrides(pron_path_);
             if (hash_out) *hash_out = nano_engine_.pronunciation_hash();
         } else {
-            /* Compute hash even before lazy model load so cache keys stay accurate */
             nano::NanoG2P tmp;
             cnt = tmp.load_pronunciation_overrides(pron_path_);
             if (hash_out) *hash_out = tmp.pronunciation_hash();
@@ -286,88 +134,24 @@ private:
             if (!pron_path_.empty()) {
                 nano_engine_.load_pronunciation_overrides(pron_path_);
             }
-            /* Q8_BLOCKS_D16_IO: 20 ConvNeXt 128<->384 blocks on dual-core 2x3 Q8MAC + AUX,
-             * 4 delicate inp/head layers on 16-bit 2x3 D16MAC (env_corr=0.99954, crisp studio phase!). */
             nano_engine_.set_compute_mode(nano::NanoComputeMode::Q8_BLOCKS_D16_IO);
         }
-        if (active_aux_owner_ != 4) {
-            micro_engine_.set_aux_hooks({});
-            voca_engine_.set_aux_hooks({});
-            tiny_engine_.set_aux_hooks({});
+        if (!aux_inited_) {
             if (aux_.init_nano(nano_engine_, 72)) {
                 nano_engine_.set_aux_hooks(aux_.nano_hooks());
             } else {
                 nano_engine_.set_aux_hooks({});
             }
-            active_aux_owner_ = 4;
-        }
-        return true;
-    }
-
-    bool ensure_micro_ready() {
-        if (!micro_engine_.is_loaded()) {
-            if (!micro_engine_.load(micro_model_, voca_lex_)) return false;
-        }
-        if (active_aux_owner_ != 1) {
-            nano_engine_.set_aux_hooks({});
-            voca_engine_.set_aux_hooks({});
-            tiny_engine_.set_aux_hooks({});
-            if (aux_.init_voca(micro_engine_, 45)) {
-                micro_engine_.set_aux_hooks(aux_.voca_hooks());
-            } else {
-                micro_engine_.set_aux_hooks({});
-            }
-            active_aux_owner_ = 1;
-        }
-        return true;
-    }
-
-    bool ensure_voca_ready() {
-        if (!voca_engine_.is_loaded()) {
-            if (!voca_engine_.load(voca_model_, voca_lex_)) return false;
-        }
-        if (active_aux_owner_ != 2) {
-            nano_engine_.set_aux_hooks({});
-            micro_engine_.set_aux_hooks({});
-            tiny_engine_.set_aux_hooks({});
-            if (aux_.init_voca(voca_engine_, 45)) {
-                voca_engine_.set_aux_hooks(aux_.voca_hooks());
-            } else {
-                voca_engine_.set_aux_hooks({});
-            }
-            active_aux_owner_ = 2;
-        }
-        return true;
-    }
-
-    bool ensure_tiny_ready() {
-        if (!tiny_engine_.is_loaded()) {
-            if (!tiny_engine_.load(tiny_model_, tiny_g2p_)) return false;
-        }
-        if (active_aux_owner_ != 3) {
-            nano_engine_.set_aux_hooks({});
-            micro_engine_.set_aux_hooks({});
-            voca_engine_.set_aux_hooks({});
-            if (aux_.init(tiny_engine_)) {
-                tiny_engine_.set_aux_hooks(aux_.hooks());
-            } else {
-                tiny_engine_.set_aux_hooks({});
-            }
-            active_aux_owner_ = 3;
+            aux_inited_ = true;
         }
         return true;
     }
 
     std::string nano_model_, nano_voices_, nano_lex_us_, nano_lex_gb_;
-    std::string micro_model_, voca_model_, voca_lex_;
-    std::string tiny_model_, tiny_g2p_;
     std::string pron_path_;
     nano::NanoTtsEngine nano_engine_;
-    voca::TinyVocaEngine micro_engine_;
-    voca::TinyVocaEngine voca_engine_;
-    tiny::TinyTtsEngine tiny_engine_;
     tiny::TinyAuxCoprocessor aux_;
-    int active_aux_owner_ = 0; /* 0=none, 1=micro, 2=voca, 3=tiny, 4=nano */
+    bool aux_inited_ = false;
     int last_sr_ = 24000;
 };
 
@@ -524,7 +308,7 @@ TtsEngine::TtsEngine() = default;
 TtsEngine::~TtsEngine() { shutdown(); }
 
 const char *TtsEngine::voice_name(int voice_idx) {
-    static const char *kNames[10] = {
+    static const char *kNames[8] = {
         "Kokoro Heart (US)",
         "Kokoro George (UK)",
         "Kokoro Bella (US)",
@@ -532,16 +316,14 @@ const char *TtsEngine::voice_name(int voice_idx) {
         "Kokoro Fenrir (US)",
         "Kokoro Emma (UK)",
         "Kokoro Isabella (UK)",
-        "Kokoro Lewis (UK)",
-        "Micro Story F",
-        "Micro Story M"
+        "Kokoro Lewis (UK)"
     };
-    if (voice_idx < 0 || voice_idx >= 10) voice_idx = 0;
+    if (voice_idx < 0 || voice_idx >= 8) voice_idx = 0;
     return kNames[voice_idx];
 }
 
 const char *TtsEngine::voice_desc(int voice_idx) {
-    static const char *kDescs[10] = {
+    static const char *kDescs[8] = {
         "Kokoro Nano Heart — Warm US Female",
         "Kokoro Nano George — Classic British Male",
         "Kokoro Nano Bella — Expressive US Female",
@@ -549,11 +331,9 @@ const char *TtsEngine::voice_desc(int voice_idx) {
         "Kokoro Nano Fenrir — Deep Audiobook US Male",
         "Kokoro Nano Emma — Refined British Female",
         "Kokoro Nano Isabella — Warm British Female",
-        "Kokoro Nano Lewis — Crisp British Male",
-        "Micro-Voca Story Female (Classic)",
-        "Micro-Voca Story Male (Classic)"
+        "Kokoro Nano Lewis — Crisp British Male"
     };
-    if (voice_idx < 0 || voice_idx >= 10) voice_idx = 0;
+    if (voice_idx < 0 || voice_idx >= 8) voice_idx = 0;
     return kDescs[voice_idx];
 }
 
@@ -720,7 +500,7 @@ void TtsEngine::save_to_cache(const std::string &path, const SpeechChunk &chunk,
     std::fclose(f);
     rename(tmp.c_str(), path.c_str());
 
-    if (prune_lru && (++cache_writes_ % 10 == 0)) {
+    if (prune_lru && (++cache_writes_ % 60 == 0)) {
         prune_cache_lru();
     }
 }
@@ -771,7 +551,7 @@ bool TtsEngine::init(const std::string &voice_dir,
         ensure_dir_exists(audiobooks_dir_);
     }
 
-    /* 1. Try Unified Dual-Core Neural Backend: Kokoro Nano (8 US/UK voices) + Micro-Voca */
+    /* 1. Flagship Kokoro Nano Dual-Core Neural Backend (8 US & UK voices, 24 kHz) */
     if (!backend_) {
         auto find_asset = [&](const std::string &fname) -> std::string {
             if (tts_file_exists(voice_dir + "/" + fname)) return voice_dir + "/" + fname;
@@ -785,16 +565,10 @@ bool TtsEngine::init(const std::string &voice_dir,
         std::string nv = find_asset("nano_voices.bin");
         std::string nu = find_asset("nano_lex_us.bin");
         std::string ng = find_asset("nano_lex_gb.bin");
-        std::string mm = find_asset("microvoca_en.tv8");
-        std::string vm = find_asset("tinyvoca_en.tv8");
-        std::string vl = find_asset("voca_lex.bin");
-        std::string tm = find_asset("tinytts_en.t16");
-        std::string tg = find_asset("tiny_cmu.g2p");
 
-        if ((!nm.empty() && !nv.empty() && !nu.empty()) ||
-            (!mm.empty() && !vl.empty()) || (!vm.empty() && !vl.empty()) || (!tm.empty() && !tg.empty())) {
+        if (!nm.empty() && !nv.empty() && !nu.empty()) {
             auto *hb = new HybridNeuralBackend();
-            if (hb->configure(nm, nv, nu, ng, mm, vm, vl, tm, tg)) {
+            if (hb->configure(nm, nv, nu, ng)) {
                 hb->set_pronunciation_path(pron_path_);
                 hb->reload_pronunciations(&pron_hash_);
                 backend_ = hb;
@@ -804,19 +578,7 @@ bool TtsEngine::init(const std::string &voice_dir,
         }
     }
 
-    /* 2. Optional Kitten-TTS-2 Pico fallback if user placed it on SD */
-    if (!backend_) {
-        std::string k2p, g2p;
-        if (tts_file_exists(voice_dir + "/kitten_pico_en.k2p")) k2p = voice_dir + "/kitten_pico_en.k2p";
-        if (tts_file_exists(voice_dir + "/cmu_en.g2p")) g2p = voice_dir + "/cmu_en.g2p";
-        if (!k2p.empty() && !g2p.empty()) {
-            auto *kb = new kitten::KittenTtsBackend();
-            if (kb->load(k2p, g2p)) backend_ = kb;
-            else delete kb;
-        }
-    }
-
-    /* 3. Graceful fallback */
+    /* 2. Graceful fallback if voice assets are missing */
     if (!backend_) {
         backend_ = new PacedPreviewBackend();
     }

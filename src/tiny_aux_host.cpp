@@ -289,6 +289,7 @@ void TinyAuxCoprocessor::release_global_dma() {
     g_aux_pool.n_dma = 0;
 }
 
+#ifndef EREADER_NANO_ONLY
 bool TinyAuxCoprocessor::init(const TinyTtsEngine &engine) {
     shutdown();
     auto *im = new Impl();
@@ -537,6 +538,10 @@ bool TinyAuxCoprocessor::init_voca(const voca::TinyVocaEngine &engine, int aux_p
             im->voca_x_max / 1024U, im->voca_y_max / 1024U, aux_pct);
     return true;
 }
+#else
+bool TinyAuxCoprocessor::init(const TinyTtsEngine &) { return false; }
+bool TinyAuxCoprocessor::init_voca(const voca::TinyVocaEngine &, int) { return false; }
+#endif
 
 bool TinyAuxCoprocessor::init_nano(const nano::NanoTtsEngine &engine, int aux_pct) {
     shutdown();
