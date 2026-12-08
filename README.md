@@ -33,7 +33,7 @@ Press **`A`** on any page and E-Reader+ reads your book aloud with **word-by-wor
 
 ---
 
-## Quick Install (RS-97 Plus / RetroFW 2.3+ / 2.4+)
+## Quick Install (RS-97 Plus / RetroFW 2.3+)
 
 1. Download **`ereader-plus.opk`** from the [**Latest Release**](https://github.com/madcatsowega/ereader-plus/releases/latest) (`9.65 MB`, self-contained with all 8 Kokoro voices, 370K US/UK dictionaries, and 5 font families).
 2. Copy `ereader-plus.opk` to `/media/RETROFW/apps/` on your SD card.
