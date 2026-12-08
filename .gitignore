@@ -17,6 +17,8 @@ assets/tts/tinyvoca_en.tv8
 assets/tts/voca_lex.bin
 
 # Editor / OS clutter
+companion/ereader-baker-cli
+companion/__pycache__/
 *.swp
 *~
 .DS_Store

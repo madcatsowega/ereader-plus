@@ -111,5 +111,14 @@ test-nano: dirs
 	    -lm -o build/test/test_nano_o3
 	./build/test/test_nano_o3
 
+companion:
+	g++ -std=c++17 -O3 -march=native -ffast-math -funroll-loops \
+	    -Wall -Wextra -Wno-unused-parameter \
+	    -I$(SRC_DIR) -Icompanion/compat \
+	    companion/ereader_baker_cli.cpp $(SRC_DIR)/book_parser.cpp \
+	    $(SRC_DIR)/prosody.cpp $(SRC_DIR)/nano_g2p.cpp $(SRC_DIR)/tts_nano.cpp \
+	    -lexpat -lz -lpthread -o companion/ereader-baker-cli
+	@echo "Companion engine ready: companion/ereader-baker-cli"
+
 clean:
-	rm -rf build
+	rm -rf build companion/ereader-baker-cli
