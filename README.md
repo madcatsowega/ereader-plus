@@ -50,11 +50,11 @@ Press **`A`** on any page and E-Reader+ reads your book aloud with **word-by-wor
 
 ---
 
-## Possibly the Lowest-Spec Real-Time Kokoro Neural TTS on Earth
+## One of the Lowest-Spec Real-Time Kokoro Neural TTS devices on Earth
 
 Running modern neural text-to-speech locally normally expects a modern multi-core laptop, smartphone, or at minimum a 64-bit quad-core ARM single-board computer with 512 MB–1 GB of RAM.
 
-**The RS-97 Plus runs an Ingenic JZ4760B — a 2009-era 65 nm 32-bit MIPS chip with 128 MB of RAM, 16 KB of L1 cache, and Linux 2.6.31.** On paper, neural TTS on this chip is supposed to be impossible (conventional guides recommend robotic formant synthesis like `eSpeak-NG` or offloading to a network server).
+**The RS-97 Plus runs an Ingenic JZ4760B — a 2009-era 65 nm 32-bit MIPS chip with 128 MB of RAM, 16 KB of L1 cache, and Linux 2.6.31.** On paper, these specs are far under what is needed to run a natural sounding neural TTS at reading speeds. But thanks to a number of bare metal optimizations, this is actually running quite smoothly! In fact this is the lowest end hardware I've seen running something like this (that I'm aware of at least) which is a testament to how efficient these engines are becoming. 
 
 ### How Does It Compare to Typical Kokoro Setups?
 
@@ -69,7 +69,7 @@ Running modern neural text-to-speech locally normally expects a modern multi-cor
 
 ---
 
-## How the Optimization Wizardry Works (Readable Deep Dive)
+## How the Optimization Wizardry Works
 
 Our very first port of Kokoro Nano to the RS-97 Plus took **16.5 seconds to generate 4.2 seconds of speech** (`3.90×` RTF — nearly 4× too slow). Getting it past real-time (`0.91×–0.96×` effective RTF at 660 MHz, **100% bit-exact** between CPU and coprocessor) took a full-stack hardware assault:
 
