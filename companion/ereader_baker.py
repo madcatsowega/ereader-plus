@@ -188,6 +188,38 @@ def upsert_pronunciation_file(path: Path, word: str, value: str):
     path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
+def telnet_exec(cmd: str, timeout: float = 15.0) -> str:
+    """Run a quick command on RS-97 Plus over Telnet with a clean sentinel."""
+    s = socket.create_connection((RS97_IP, 23), timeout=5.0)
+    def recv_until(marker: bytes, lim: float) -> bytes:
+        s.settimeout(lim)
+        buf = b""
+        t0 = time.time()
+        while time.time() - t0 < lim:
+            try:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if marker in buf:
+                    break
+            except socket.timeout:
+                break
+        return buf
+
+    recv_until(b"login:", 5.0)
+    s.sendall(b"root\n")
+    recv_until(b"# ", 5.0)
+    s.sendall((cmd + "; printf '__FIN_%s__\\n' 'OK'\n").encode("utf-8"))
+    out = recv_until(b"__FIN_OK__", timeout)
+    try:
+        s.sendall(b"exit\n")
+    except Exception:
+        pass
+    s.close()
+    return out.decode("latin1", errors="replace")
+
+
 def ftp_connect(timeout=8.0) -> ftplib.FTP:
     ftp = ftplib.FTP()
     ftp.connect(RS97_IP, 21, timeout=timeout)
@@ -351,9 +383,21 @@ class SyncWorker(QThread):
                         ftp.storbinary(f"STOR {bname}", f, blocksize=65536)
                     uploaded_book_msg = f" + e-book '{bname}'"
 
-            # 3. Upload only missing .ttc files
+            # 3. Upload only missing .ttc files (use fast Telnet ls so 4,000+ file folders never time out bftpd!)
             local_files = sorted(self.local_audio_dir.glob("*.ttc"))
-            remote_existing = {n for n, is_dir, sz in ftp_list_names(ftp, remote_book_dir) if not is_dir and sz > 20}
+            remote_existing = set()
+            try:
+                out = telnet_exec(f"ls '{remote_book_dir}' 2>/dev/null", timeout=15.0)
+                for ln in out.splitlines():
+                    for tok in ln.split():
+                        if tok.endswith(".ttc"):
+                            remote_existing.add(tok)
+            except Exception:
+                try:
+                    ftp.cwd(remote_book_dir)
+                    remote_existing = {os.path.basename(n) for n in ftp.nlst() if n.endswith(".ttc")}
+                except Exception:
+                    remote_existing = set()
             to_send = [p for p in local_files if p.name not in remote_existing]
             skipped = len(local_files) - len(to_send)
 
@@ -386,18 +430,19 @@ class SyncWorker(QThread):
                         f"Uploading audio {idx + 1}/{len(to_send)} ({fmt_bytes(sent_bytes)}) — {skipped} already on SD"
                     )
 
+            # Write tiny manifest.json so Refresh Library reads exact count & bytes in 0.01s!
+            try:
+                tot_local_bytes = sum(p.stat().st_size for p in local_files)
+                man = json.dumps({"files": len(local_files), "bytes": tot_local_bytes}).encode("utf-8")
+                ftp.cwd(remote_book_dir)
+                ftp.storbinary("STOR manifest.json", io.BytesIO(man))
+            except Exception:
+                pass
+
             ftp.quit()
             # Trigger sync via telnet best-effort so FAT32 flushes cleanly
             try:
-                s = socket.create_connection((RS97_IP, 23), timeout=3)
-                s.settimeout(3)
-                s.recv(1024)
-                s.sendall(b"root\n")
-                time.sleep(0.3)
-                s.recv(1024)
-                s.sendall(b"sync\nexit\n")
-                time.sleep(0.5)
-                s.close()
+                telnet_exec("sync", timeout=8.0)
             except Exception:
                 pass
 
@@ -487,25 +532,48 @@ class DeviceScanWorker(QThread):
 
     def run(self):
         try:
-            ftp = ftp_connect(timeout=8.0)
+            ftp = ftp_connect(timeout=12.0)
             books = ftp_list_names(ftp, RS97_EBOOKS_DIR)
             ab_dirs = ftp_list_names(ftp, RS97_AUDIOBOOKS_DIR)
-            baked_map = {}
-            for dname, is_dir, _ in ab_dirs:
-                if not is_dir:
-                    continue
-                files = ftp_list_names(ftp, f"{RS97_AUDIOBOOKS_DIR}/{dname}")
-                cnt = sum(1 for _, idir, sz in files if not idir and sz > 20)
-                tot_b = sum(sz for _, idir, sz in files if not idir)
-                baked_map[dname] = (cnt, tot_b)
-
             pron_info = "Not found"
             for name, is_dir, sz in ftp_list_names(ftp, RS97_DATA_DIR):
                 if name == "pronunciations.txt" and not is_dir:
                     pron_info = f"{fmt_bytes(sz)}"
                     break
 
+            baked_map = {}
+            need_telnet = []
+            for dname, is_dir, _ in ab_dirs:
+                if not is_dir:
+                    continue
+                # Fast path: read manifest.json (0.01s even for 5,000+ baked sentences!)
+                try:
+                    buf = io.BytesIO()
+                    ftp.retrbinary(f"RETR {RS97_AUDIOBOOKS_DIR}/{dname}/manifest.json", buf.write)
+                    m = json.loads(buf.getvalue().decode("utf-8"))
+                    baked_map[dname] = (int(m.get("files", 0)), int(m.get("bytes", 0)))
+                except Exception:
+                    need_telnet.append(dname)
             ftp.quit()
+
+            # Fast Telnet count for any book dir without manifest.json (avoids bftpd LIST timeout!)
+            if need_telnet:
+                try:
+                    cmd = (
+                        f"for d in {RS97_AUDIOBOOKS_DIR}/*; do "
+                        "[ -d \"$d\" ] && echo \"AB:$(basename \"$d\") $(ls \"$d\" | wc -l)\"; done"
+                    )
+                    out = telnet_exec(cmd, timeout=15.0)
+                    for ln in out.splitlines():
+                        if ln.startswith("AB:"):
+                            parts = ln[3:].strip().split()
+                            if len(parts) >= 2 and parts[0] in need_telnet:
+                                cnt = int(parts[1])
+                                baked_map[parts[0]] = (cnt, cnt * 60000)
+                except Exception:
+                    for dname in need_telnet:
+                        baked_map[dname] = (1, 0)
+
             rows = []
             for name, is_dir, sz in sorted(books, key=lambda x: x[0].lower()):
                 if is_dir:
@@ -1786,6 +1854,12 @@ class EReaderStudioWindow(QMainWindow):
         if ans != QMessageBox.Yes:
             return
         try:
+            # Validate book_id is strictly 16 hex chars before fast Telnet rm -rf!
+            if len(bid) == 16 and all(c in "0123456789abcdef" for c in bid):
+                telnet_exec(f"rm -rf '{RS97_AUDIOBOOKS_DIR}/{bid}' && sync", timeout=20.0)
+                self._refresh_device_library()
+                QMessageBox.information(self, "Deleted", f"Deleted baked audiobook folder for {fname}.")
+                return
             ftp = ftp_connect(timeout=15.0)
             rdir = f"{RS97_AUDIOBOOKS_DIR}/{bid}"
             files = ftp_list_names(ftp, rdir)
