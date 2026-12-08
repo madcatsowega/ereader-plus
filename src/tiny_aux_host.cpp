@@ -7,8 +7,8 @@
 
 #ifdef RETROFW
 #include <libjzaux.h>
-#include "../aux/tiny_aux_proto.h"
-#include "../aux/tiny_aux_fw.h"
+#include "../aux_fw/tiny_aux_proto.h"
+#include "../aux_fw/tiny_aux_fw.h"
 #include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>

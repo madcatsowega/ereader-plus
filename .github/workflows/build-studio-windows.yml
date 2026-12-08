@@ -19,13 +19,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          sparse-checkout: |
-            src
-            companion
-            assets/tts
-            opk
-          sparse-checkout-cone-mode: true
 
       - name: Setup MSYS2 MinGW64 (GCC + expat + zlib)
         uses: msys2/setup-msys2@v2
