@@ -1,4 +1,4 @@
-name: Build E-Reader+ Studio (Windows Portable)
+name: Build E-Reader+ Studio (Windows & Linux Portable)
 
 on:
   workflow_dispatch:
@@ -10,6 +10,110 @@ permissions:
   contents: write
 
 jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libexpat1-dev zlib1g-dev
+
+      - name: Compile portable Linux x86_64 ereader-baker-cli
+        run: |
+          g++ -std=c++17 -O3 -march=x86-64-v2 -ffast-math -funroll-loops \
+            -Wall -Wextra -Wno-unused-parameter \
+            -Isrc -Icompanion/compat \
+            companion/ereader_baker_cli.cpp src/book_parser.cpp \
+            src/prosody.cpp src/nano_g2p.cpp src/tts_nano.cpp \
+            -lexpat -lz -lpthread -o companion/ereader-baker-cli
+          strip companion/ereader-baker-cli
+          ls -lh companion/ereader-baker-cli
+
+      - name: Smoke-test Linux Kokoro Nano CLI
+        run: |
+          ./companion/ereader-baker-cli audition \
+            --text "Dejah Thoris and Captain Blood." \
+            --out test_lin.wav \
+            --assets assets/tts \
+            --pron companion/default_pronunciations.txt \
+            --voice 5 --speed 100
+          ls -lh test_lin.wav
+          rm -f test_lin.wav
+
+      - name: Setup Python 3.11 & PyQt5 + PyInstaller
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Bundle standalone E-Reader-Plus-Studio (Linux)
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyQt5 pyinstaller
+          pyinstaller --noconfirm --onedir \
+            --name "E-Reader-Plus-Studio" \
+            --paths companion \
+            --hidden-import reader_widget \
+            companion/ereader_baker.py
+
+      - name: Assemble portable Linux tar.gz
+        run: |
+          STAGE="dist/E-Reader-Plus-Studio"
+          cp companion/ereader-baker-cli "$STAGE/"
+          cp companion/default_pronunciations.txt "$STAGE/"
+          cp opk/icon.png "$STAGE/"
+          mkdir -p "$STAGE/assets/tts"
+          cp assets/tts/nano_edge.ne8 assets/tts/nano_voices.bin \
+             assets/tts/nano_lex_us.bin assets/tts/nano_lex_gb.bin \
+             "$STAGE/assets/tts/"
+          cat > "$STAGE/README_LINUX.txt" <<'EOF'
+          E-Reader+ Studio (Linux x86_64 Portable Edition)
+          ================================================
+          1. Run ./E-Reader-Plus-Studio (or run ./install-desktop-shortcut.sh
+             to add "E-Reader+ Studio" to your application menu).
+          2. Drag-and-drop any EPUB/TXT/MD/FB2/HTML/MOBI to read & listen on PC
+             or bake full audiobooks across all CPU cores.
+          3. Plug in your RS-97 Plus via USB (169.254.1.1) for 1-click audiobook,
+             pronunciation, and 2-way reading progress sync!
+          EOF
+          cat > "$STAGE/install-desktop-shortcut.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          mkdir -p "$HOME/.local/share/applications"
+          cat > "$HOME/.local/share/applications/ereader-plus-studio.desktop" <<DESK
+          [Desktop Entry]
+          Type=Application
+          Name=E-Reader+ Studio
+          Comment=Kokoro Nano Reader, Audiobook Baker & RS-97 Plus Sync
+          Exec="$DIR/E-Reader-Plus-Studio"
+          Icon=$DIR/icon.png
+          Terminal=false
+          Categories=Utility;Audio;Office;
+          DESK
+          echo "Installed E-Reader+ Studio to your application menu!"
+          EOF
+          chmod +x "$STAGE/install-desktop-shortcut.sh" "$STAGE/ereader-baker-cli" "$STAGE/E-Reader-Plus-Studio"
+          tar -czf E-Reader-Plus-Studio-Linux-x86_64.tar.gz -C dist E-Reader-Plus-Studio
+          ls -lh E-Reader-Plus-Studio-Linux-x86_64.tar.gz
+
+      - name: Upload Linux tar.gz artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: E-Reader-Plus-Studio-Linux-x86_64
+          path: E-Reader-Plus-Studio-Linux-x86_64.tar.gz
+
+      - name: Attach Linux tar.gz to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release upload "$TAG" E-Reader-Plus-Studio-Linux-x86_64.tar.gz --clobber
+
   build-windows:
     runs-on: windows-latest
     defaults:
