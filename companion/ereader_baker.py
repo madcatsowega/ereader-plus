@@ -175,10 +175,16 @@ def ftp_connect(timeout=8.0) -> ftplib.FTP:
 
 
 def rs97_is_reachable() -> bool:
+    """Fast ICMP ping check — avoids spamming RetroFW inetd/bftpd on port 21."""
     try:
-        with socket.create_connection((RS97_IP, 21), timeout=1.2):
-            return True
-    except OSError:
+        r = subprocess.run(
+            ["ping", "-c", "1", "-W", "1", RS97_IP],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+        )
+        return r.returncode == 0
+    except Exception:
         return False
 
 
@@ -366,6 +372,78 @@ class SyncWorker(QThread):
             self.failed.emit(f"RS-97 Plus sync failed: {e}")
 
 
+class ConnCheckWorker(QThread):
+    status = pyqtSignal(bool)
+
+    def run(self):
+        self.status.emit(rs97_is_reachable())
+
+
+class DownloadBookWorker(QThread):
+    progress = pyqtSignal(int, int, str)
+    finished_ok = pyqtSignal(str, str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, filename: str, local_dst: Path, expected_size: int = 0):
+        super().__init__()
+        self.filename = filename
+        self.local_dst = local_dst
+        self.expected_size = expected_size
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        tmp_path = self.local_dst.with_suffix(self.local_dst.suffix + ".tmp")
+        try:
+            ftp = ftp_connect(timeout=60.0)
+            ftp.cwd(RS97_EBOOKS_DIR)
+            total = self.expected_size
+            if total <= 0:
+                try:
+                    total = ftp.size(self.filename) or 0
+                except Exception:
+                    total = 0
+
+            got = [0]
+            t0 = time.time()
+            last_emit = [t0]
+
+            with open(tmp_path, "wb") as f:
+                def on_chunk(data: bytes):
+                    if self._cancelled:
+                        raise RuntimeError("Download cancelled.")
+                    f.write(data)
+                    got[0] += len(data)
+                    now = time.time()
+                    if now - last_emit[0] >= 0.15:
+                        last_emit[0] = now
+                        rate = got[0] / max(0.05, now - t0)
+                        msg = (
+                            f"Downloading {self.filename}: {fmt_bytes(got[0])}"
+                            + (f" / {fmt_bytes(total)}" if total > 0 else "")
+                            + f" ({fmt_bytes(int(rate))}/s)"
+                        )
+                        self.progress.emit(got[0], max(total, got[0], 1), msg)
+
+                ftp.retrbinary(f"RETR {self.filename}", on_chunk, blocksize=65536)
+            ftp.quit()
+
+            if tmp_path.stat().st_size == 0:
+                tmp_path.unlink(missing_ok=True)
+                self.failed.emit("Downloaded 0 bytes — check connection and retry.")
+                return
+            tmp_path.replace(self.local_dst)
+            self.finished_ok.emit(str(self.local_dst), f"{RS97_EBOOKS_DIR}/{self.filename}")
+        except Exception as e:
+            tmp_path.unlink(missing_ok=True)
+            err = str(e)
+            if "timed out" in err.lower() or "refused" in err.lower():
+                err += "\n\nTip: Your RS-97 Plus may have entered screen sleep (80s idle). Tap a button on the handheld to wake it and try again!"
+            self.failed.emit(err)
+
+
 class DeviceScanWorker(QThread):
     loaded = pyqtSignal(list, str)
     failed = pyqtSignal(str)
@@ -551,6 +629,8 @@ class EReaderStudioWindow(QMainWindow):
         self.bake_worker: BakeWorker = None
         self.sync_worker: SyncWorker = None
         self.dev_worker: DeviceScanWorker = None
+        self.dl_worker: DownloadBookWorker = None
+        self.conn_worker: ConnCheckWorker = None
         self.device_books_cache: list = []
 
         self._build_ui()
@@ -916,14 +996,20 @@ class EReaderStudioWindow(QMainWindow):
     # Device Connectivity & Helpers
     # ------------------------------------------------------------------
     def _check_device_status(self):
-        ok = rs97_is_reachable()
+        if self.conn_worker and self.conn_worker.isRunning():
+            return
+        self.conn_worker = ConnCheckWorker()
+        self.conn_worker.status.connect(self._on_device_status)
+        self.conn_worker.start()
+
+    def _on_device_status(self, ok: bool):
         if ok:
             self.lbl_conn.setText(f"● RS-97 Plus Connected ({RS97_IP})")
             self.lbl_conn.setStyleSheet(
                 "background:#1F3A2E; padding:6px 12px; border-radius:12px; font-weight:700; color:#7CE0B0;"
             )
         else:
-            self.lbl_conn.setText("○ RS-97 Plus Not Detected")
+            self.lbl_conn.setText("○ RS-97 Plus Not Detected (Asleep / Unplugged)")
             self.lbl_conn.setStyleSheet(
                 "background:#352B23; padding:6px 12px; border-radius:12px; font-weight:600; color:#E0AD74;"
             )
@@ -1085,22 +1171,49 @@ class EReaderStudioWindow(QMainWindow):
         if dlg.exec_() == QDialog.Accepted and lw.currentItem():
             self._pull_and_load_device_book(lw.currentItem().text())
 
-    def _pull_and_load_device_book(self, filename: str):
-        local_dst = PULLED_BOOKS_DIR / filename
+    def _pull_and_load_device_book(self, filename: str, expected_size: int = 0):
         rpath = f"{RS97_EBOOKS_DIR}/{filename}"
-        if not local_dst.exists():
-            self.lbl_status.setText(f"Downloading {filename} from RS-97 Plus...")
-            QApplication.processEvents()
-            try:
-                ftp = ftp_connect(timeout=15.0)
-                ftp.cwd(RS97_EBOOKS_DIR)
-                with open(local_dst, "wb") as f:
-                    ftp.retrbinary(f"RETR {filename}", f.write, blocksize=65536)
-                ftp.quit()
-            except Exception as e:
-                QMessageBox.critical(self, "Download Failed", str(e))
-                return
-        self._load_book_file(local_dst, remote_path=rpath)
+        # 1. Instant local match if already downloaded or sitting in ~/Downloads!
+        for cand in (PULLED_BOOKS_DIR / filename, Path.home() / "Downloads" / filename):
+            if cand.is_file() and cand.stat().st_size > 0:
+                if expected_size <= 0 or cand.stat().st_size == expected_size:
+                    self._load_book_file(cand, remote_path=rpath)
+                    return
+
+        if not rs97_is_reachable():
+            QMessageBox.warning(
+                self, "RS-97 Plus Asleep or Disconnected",
+                "Could not reach RS-97 Plus (169.254.1.1).\n\n"
+                "Tap any button on your handheld to wake it from screen sleep, then try again."
+            )
+            return
+
+        local_dst = PULLED_BOOKS_DIR / filename
+        self.btn_bake.setEnabled(False)
+        self.btn_sync.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.pbar.setRange(0, 100)
+        self.pbar.setValue(0)
+        self.lbl_status.setText(f"Downloading {filename} from RS-97 Plus...")
+
+        self.dl_worker = DownloadBookWorker(filename, local_dst, expected_size)
+        self.dl_worker.progress.connect(
+            lambda cur, tot, msg: (self.pbar.setValue(int(cur * 100 / max(1, tot))), self.lbl_status.setText(msg))
+        )
+        self.dl_worker.finished_ok.connect(self._on_download_book_ok)
+        self.dl_worker.failed.connect(self._on_download_book_failed)
+        self.dl_worker.start()
+
+    def _on_download_book_ok(self, local_path: str, remote_path: str):
+        self.btn_cancel.setEnabled(False)
+        self.pbar.setValue(100)
+        self._load_book_file(Path(local_path), remote_path=remote_path)
+
+    def _on_download_book_failed(self, err: str):
+        self.btn_cancel.setEnabled(False)
+        self.btn_bake.setEnabled(self.current_book_path is not None)
+        self.lbl_status.setText("Download failed.")
+        QMessageBox.critical(self, "Download Failed", err)
 
     # ------------------------------------------------------------------
     # Baking Execution
@@ -1233,6 +1346,8 @@ class EReaderStudioWindow(QMainWindow):
             self.bake_worker.cancel()
         if self.sync_worker and self.sync_worker.isRunning():
             self.sync_worker.cancel()
+        if self.dl_worker and self.dl_worker.isRunning():
+            self.dl_worker.cancel()
 
     def _sync_baked_to_device(self):
         if not self.current_book_info:
@@ -1528,8 +1643,9 @@ class EReaderStudioWindow(QMainWindow):
             return
         row = sel[0].row()
         fname = self.tbl_dev.item(row, 0).text()
+        expected_sz = self.device_books_cache[row]["size"] if row < len(self.device_books_cache) else 0
         self.tabs.setCurrentIndex(0)
-        self._pull_and_load_device_book(fname)
+        self._pull_and_load_device_book(fname, expected_size=expected_sz)
 
     def _delete_selected_device_baked(self):
         sel = self.tbl_dev.selectedItems()
