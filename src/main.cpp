@@ -8,6 +8,7 @@
 #include "tiny_aux_host.h"
 #include "tts_engine.h"
 #include "types.h"
+#include <rs97_resume.h>
 
 #include <SDL.h>
 #include <algorithm>
@@ -2689,13 +2690,37 @@ struct App {
         if (blog) std::fclose(blog);
         last_stat_tick = SDL_GetTicks();
 
+        rs97_resume_init();
+        if (rs97_resume_is_auto_resume() && !library.empty()) {
+            int best = -1;
+            uint64_t best_ts = 0;
+            for (int i = 0; i < (int)library.size(); ++i) {
+                if (library[i].last_opened > best_ts) {
+                    best_ts = library[i].last_opened;
+                    best = i;
+                }
+            }
+            if (best >= 0 && open_book(best)) {
+                rs97_toast("Resumed Reading");
+            }
+        }
+
         while (running) {
             SDL_Event ev;
             bool active_loop = anim_active || tts.is_playing() || tts.is_baking() ||
                                (overlay == OverlayMode::BAKE_PROGRESS) ||
                                !toast_msg.empty() || (prebuf_due_ms != 0) || (pocket_unlock_armed_ms != 0);
-            uint32_t wait_ms = anim_active ? 16U : 60U;
-            bool got_ev = active_loop ? (SDL_WaitEventTimeout(&ev, wait_ms) != 0) : (SDL_WaitEvent(&ev) != 0);
+            uint32_t wait_ms = anim_active ? 16U : (active_loop ? 60U : 250U);
+            bool got_ev = (SDL_WaitEventTimeout(&ev, wait_ms) != 0);
+
+            if (rs97_resume_consume_snapshot_req()) {
+                running = false;
+                break;
+            }
+            if (rs97_resume_consume_quicksave_req()) {
+                persist_active_book();
+                rs97_toast("Reading Spot Saved");
+            }
 
             if (got_ev) {
                 do {
