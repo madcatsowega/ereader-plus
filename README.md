@@ -69,7 +69,7 @@ Running modern neural text-to-speech locally normally expects a modern multi-cor
 
 ---
 
-## How the Optimization Wizardry Works
+## How the Optimization Works
 
 Our very first port of Kokoro Nano to the RS-97 Plus took **16.5 seconds to generate 4.2 seconds of speech** (`3.90×` RTF — nearly 4× too slow). Getting it past real-time (`0.91×–0.96×` effective RTF at 660 MHz, **100% bit-exact** between CPU and coprocessor) took a full-stack hardware assault:
 
