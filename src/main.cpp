@@ -137,7 +137,9 @@ enum class OverlayMode {
     NONE = 0,
     QUICK_DRAWER,
     LIB_MENU,
+    BOOK_INFO,
     BOOK_MENU,
+    BOOK_STATS,
     TOC,
     BOOKMARKS,
     SCRUBBER,
@@ -154,7 +156,8 @@ enum class OverlayMode {
 enum class OskPurpose {
     BOOK_SEARCH = 0,
     HIGHLIGHT_FILTER,
-    PRON_OVERRIDE
+    PRON_OVERRIDE,
+    LIBRARY_SEARCH
 };
 
 struct PageSentenceSpan {
@@ -191,8 +194,13 @@ struct App {
     std::vector<LibraryEntry> library;
     std::vector<int> filtered_indices;
     LibraryFilter lib_filter = LibraryFilter::ALL;
+    std::string lib_search_query;
     int lib_sel = 0;
     int lib_scroll = 0;
+    int book_info_idx = -1;
+    int book_info_baked_cnt = 0;
+    uint64_t book_info_baked_bytes = 0;
+    bool book_info_reset_armed = false;
     std::unordered_map<std::string, DecodedImage> cover_cache;
 
     /* Active book state */
@@ -286,6 +294,49 @@ struct App {
     uint32_t prebuf_due_ms    = 0;
     bool     dirty            = true;
 
+    /* Physical width/height of 1 framebuffer pixel on RS-97 Plus 320x480 4:3 IPS */
+    float phys_px_aspect() const {
+#ifdef RETROFW
+        return (cfg.orientation == Orientation::LANDSCAPE_0) ? 2.0f : 0.5f;
+#else
+        return 1.0f;
+#endif
+    }
+
+    static const char *format_name_short(BookFormat f) {
+        switch (f) {
+            case BookFormat::EPUB:     return "EPUB";
+            case BookFormat::MOBI:     return "MOBI";
+            case BookFormat::FB2:      return "FB2";
+            case BookFormat::MARKDOWN: return "MD";
+            case BookFormat::HTML:     return "HTML";
+            case BookFormat::TXT:      return "TXT";
+            default:                   return "BOOK";
+        }
+    }
+
+    static std::string format_duration_hm(uint32_t total_sec) {
+        uint32_t mins = (total_sec + 30U) / 60U;
+        char buf[32];
+        if (mins >= 60U) std::snprintf(buf, sizeof(buf), "%uh %um", mins / 60U, mins % 60U);
+        else             std::snprintf(buf, sizeof(buf), "%um", std::max(1U, mins));
+        return std::string(buf);
+    }
+
+    /* Personalized reading speed in chars/minute (falls back cleanly to ~230 WPM = 1,250 cpm) */
+    float estimate_reading_cpm() const {
+        if (active_lib_idx >= 0 && active_lib_idx < (int)library.size()) {
+            const auto &e = library[active_lib_idx];
+            if (e.read_seconds >= 180 && book.total_book_chars > 5000 && e.progress_pct >= 1.5f) {
+                float chars_done = (e.progress_pct / 100.0f) * (float)book.total_book_chars;
+                float mins_done  = (float)e.read_seconds / 60.0f;
+                float cpm = chars_done / std::max(1.0f, mins_done);
+                if (cpm >= 700.0f && cpm <= 2400.0f) return cpm;
+            }
+        }
+        return 1250.0f;
+    }
+
     /* Native 320x480 2:1-pixel UI chrome scale helpers (keeps physical UI identical!) */
     int sx(int px) const {
 #ifdef RETROFW
@@ -330,11 +381,18 @@ struct App {
 
     void rebuild_library_filter() {
         filtered_indices.clear();
+        std::string ql = to_lower_copy(lib_search_query);
         for (int i = 0; i < (int)library.size(); i++) {
             const auto &e = library[i];
             if (lib_filter == LibraryFilter::READING && (e.progress_pct <= 0.1f || e.finished)) continue;
             if (lib_filter == LibraryFilter::UNREAD  && (e.progress_pct > 0.1f || e.finished)) continue;
             if (lib_filter == LibraryFilter::FINISHED && !e.finished) continue;
+            if (!ql.empty()) {
+                if (to_lower_copy(e.title).find(ql) == std::string::npos &&
+                    to_lower_copy(e.author).find(ql) == std::string::npos) {
+                    continue;
+                }
+            }
             filtered_indices.push_back(i);
         }
         std::sort(filtered_indices.begin(), filtered_indices.end(), [&](int ia, int ib) {
@@ -762,6 +820,10 @@ struct App {
     }
 
     void draw_cover_thumb(const LibraryEntry &e, int x, int y, int w, int h, const ThemePalette &pal) {
+        const float px_asp = phys_px_aspect();
+        int dx = x, dy = y, dw = w, dh = h;
+        bool drew_img = false;
+
         if (!e.cover_bytes.empty()) {
             auto it = cover_cache.find(e.id);
             if (it == cover_cache.end()) {
@@ -770,16 +832,54 @@ struct App {
                     it = cover_cache.emplace(e.id, std::move(img)).first;
                 }
             }
-            if (it != cover_cache.end()) {
-                gfx.blit_image_scaled(it->second, x, y, w, h, pal.is_dark, pal.bg, 4);
-                gfx.draw_rounded_border(x, y, w, h, 4, pal.border, 160);
-                return;
+            if (it != cover_cache.end() && it->second.w > 0 && it->second.h > 0) {
+                /* Preserve true physical cover aspect ratio on 2:1 / 1:2 non-square pixels! */
+                float nat = (float)it->second.w / (float)it->second.h;
+                float fb_ratio = nat / px_asp;
+                dw = w;
+                dh = (int)((float)w / fb_ratio + 0.5f);
+                if (dh > h) {
+                    dh = h;
+                    dw = (int)((float)h * fb_ratio + 0.5f);
+                }
+                dw = std::max(8, std::min(w, dw));
+                dh = std::max(8, std::min(h, dh));
+                dx = x + (w - dw) / 2;
+                dy = y + (h - dh) / 2;
+                gfx.fill_rounded_rect(dx + sx(2), dy + sy(2), dw, dh, 4, {0, 0, 0}, pal.is_dark ? 95 : 55);
+                gfx.blit_image_scaled(it->second, dx, dy, dw, dh, pal.is_dark, pal.bg, 4);
+                gfx.draw_rounded_border(dx, dy, dw, dh, 4, pal.border, 175);
+                drew_img = true;
             }
         }
-        /* Minimalist typographic cloth cover */
-        gfx.draw_cloth_cover_bg(x, y, w, h, e.title);
-        fonts.draw_text(gfx, x + sx(6), y + sy(8), e.title, 9, {246, 238, 220}, STYLE_BOLD, 240, false, w - sx(10));
-        fonts.draw_text(gfx, x + sx(6), y + h - sy(16), e.author, 8, {220, 206, 178}, STYLE_ITALIC, 210, false, w - sx(10));
+        if (!drew_img) {
+            /* Authentic 2:3 physical paperback proportion even for minimalist cloth covers */
+            float fb_ratio = 0.667f / px_asp;
+            dw = w;
+            dh = (int)((float)w / fb_ratio + 0.5f);
+            if (dh > h) {
+                dh = h;
+                dw = (int)((float)h * fb_ratio + 0.5f);
+            }
+            dw = std::max(8, std::min(w, dw));
+            dh = std::max(8, std::min(h, dh));
+            dx = x + (w - dw) / 2;
+            dy = y + (h - dh) / 2;
+            gfx.fill_rounded_rect(dx + sx(2), dy + sy(2), dw, dh, 4, {0, 0, 0}, pal.is_dark ? 95 : 55);
+            gfx.draw_cloth_cover_bg(dx, dy, dw, dh, e.title);
+            if (dw >= sx(36)) {
+                fonts.draw_text(gfx, dx + sx(5), dy + sy(7), e.title, 9, {246, 238, 220}, STYLE_BOLD, 240, false, dw - sx(9));
+                fonts.draw_text(gfx, dx + sx(5), dy + dh - sy(15), e.author, 8, {220, 206, 178}, STYLE_ITALIC, 210, false, dw - sx(9));
+            }
+        }
+        /* Crisp green "AUD" badge when a pre-baked 0%-CPU audiobook is ready on SD! */
+        if (e.has_baked_audio && dw >= sx(32) && dh >= sy(28)) {
+            int bw = sx(26), bh = sy(12);
+            int bx = dx + dw - bw - sx(2);
+            int by = dy + sy(2);
+            gfx.fill_rounded_rect(bx, by, bw, bh, 3, {46, 138, 92}, 235);
+            fonts.draw_text(gfx, bx + sx(3), by + sy(1), "AUD", 8, {255, 255, 255}, STYLE_BOLD, 255, true);
+        }
     }
 
     void render_library(FrostedRegion &frosted) {
@@ -825,13 +925,17 @@ struct App {
             fonts.draw_text(gfx, px + sx(6), py + sy(4), kFilters[f], 10, tc, act ? STYLE_BOLD : STYLE_REGULAR, 255, true);
             px += pw + sx(4);
         }
-        std::string sort_lbl = std::string("Sort:") + sort_mode_name(cfg.lib_sort_mode);
+        std::string sort_lbl = lib_search_query.empty()
+            ? (std::string("Sort:") + sort_mode_name(cfg.lib_sort_mode))
+            : ("\"" + lib_search_query + "\"");
         int sw = fonts.measure_text(sort_lbl, 9, STYLE_BOLD, true) + sx(10);
         if (W - sx(10) - sw > px + sx(4)) {
             int sbx = W - sx(10) - sw;
-            gfx.fill_rounded_rect(sbx, py, sw, ph, std::min(10, ph / 2), pal.bg_alt, 230);
-            gfx.draw_rounded_border(sbx, py, sw, ph, std::min(10, ph / 2), pal.border, 160);
-            fonts.draw_text(gfx, sbx + sx(5), py + sy(5), sort_lbl, 9, pal.accent, STYLE_BOLD, 240, true);
+            gfx.fill_rounded_rect(sbx, py, sw, ph, std::min(10, ph / 2),
+                                  lib_search_query.empty() ? pal.bg_alt : pal.accent, 235);
+            if (lib_search_query.empty()) gfx.draw_rounded_border(sbx, py, sw, ph, std::min(10, ph / 2), pal.border, 160);
+            fonts.draw_text(gfx, sbx + sx(5), py + sy(5), sort_lbl, 9,
+                            lib_search_query.empty() ? pal.accent : ColorRGB{255, 255, 255}, STYLE_BOLD, 245, true);
         }
 
         int y = sy(68);
@@ -879,8 +983,7 @@ struct App {
 
                     int title_band = sy(18);
                     int cov_h = std::max(sy(28), cell_h - title_band - sy(8));
-                    int cov_w = std::min(cell_w - sx(10), (int)(cov_h * (cfg.orientation == Orientation::LANDSCAPE_0 ? 0.55f : 0.85f)));
-                    if (cov_w < sx(26)) cov_w = std::min(cell_w - sx(8), sx(48));
+                    int cov_w = cell_w - sx(10);
                     int cov_x = cx + (cell_w - cov_w) / 2;
                     int cov_y = ry + sy(4);
                     draw_cover_thumb(e, cov_x, cov_y, cov_w, cov_h, pal);
@@ -984,6 +1087,7 @@ struct App {
 
         if (overlay == OverlayMode::QUICK_DRAWER)    render_quick_drawer(frosted);
         else if (overlay == OverlayMode::LIB_MENU)   render_lib_menu(frosted);
+        else if (overlay == OverlayMode::BOOK_INFO)  render_book_info(frosted);
         else if (overlay == OverlayMode::HIGHLIGHTS) render_highlights(frosted);
         else if (overlay == OverlayMode::OSK)        render_osk(frosted);
     }
@@ -1025,14 +1129,19 @@ struct App {
                     }
                 }
             }
-            if (it != inline_img_cache.end()) {
+            if (it != inline_img_cache.end() && it->second.w > 0 && it->second.h > 0) {
                 const DecodedImage &img = it->second;
-                /* Preserve aspect ratio centered inside box */
-                float sx = (float)im.w / (float)std::max(1, img.w);
-                float sy = (float)im.h / (float)std::max(1, img.h);
-                float sc = std::min(sx, sy);
-                int dw = std::max(8, (int)(img.w * sc));
-                int dh = std::max(8, (int)(img.h * sc));
+                /* Preserve true physical aspect ratio on 2:1 / 1:2 non-square pixels! */
+                float nat = (float)img.w / (float)img.h;
+                float fb_ratio = nat / phys_px_aspect();
+                int dw = im.w;
+                int dh = (int)((float)im.w / fb_ratio + 0.5f);
+                if (dh > im.h) {
+                    dh = im.h;
+                    dw = (int)((float)im.h * fb_ratio + 0.5f);
+                }
+                dw = std::max(8, std::min<int>(im.w, dw));
+                dh = std::max(8, std::min<int>(im.h, dh));
                 int dx = im.x + (im.w - dw) / 2;
                 int dy = im.y + (im.h - dh) / 2;
                 gfx.blit_image_scaled(img, dx, dy, dw, dh, pal.is_dark, pal.bg, 4);
@@ -1148,11 +1257,16 @@ struct App {
                                   rem_s / 60, rem_s % 60);
                 }
             } else if (cfg.footer_mode == FooterMode::TIME_LEFT) {
-                /* Estimate ~1.1 min per portrait page at calm reading speed */
-                int pages_left_ch = std::max(1, (int)pages.size() - cur_page);
-                int mins_ch = std::max(1, (pages_left_ch * 11 + 5) / 10);
+                /* Dynamic character-accurate Kobo/Kindle ETA using personalized reading pace! */
+                float cpm = estimate_reading_cpm();
+                uint32_t ch_tot = (cur_chapter >= 0 && cur_chapter < (int)book.chapters.size())
+                                  ? book.chapters[cur_chapter].total_chars : 0;
+                uint32_t ch_pos = (cur_page >= 0 && cur_page < (int)pages.size())
+                                  ? pages[cur_page].start_offset : 0;
+                uint32_t rem_ch = (ch_tot > ch_pos) ? (ch_tot - ch_pos) : 0;
+                int mins_ch = std::max(1, (int)((float)rem_ch / cpm + 0.5f));
                 uint64_t rem_chars = (uint64_t)((100.0f - book_pct) * (float)book.total_book_chars / 100.0f);
-                int mins_book = std::max(mins_ch, (int)(rem_chars / 1150));
+                int mins_book = std::max(mins_ch, (int)((float)rem_chars / cpm + 0.5f));
                 if (mins_book >= 60) {
                     std::snprintf(fbuf, sizeof(fbuf), "%dm left in ch • %dh %dm book",
                                   mins_ch, mins_book / 60, mins_book % 60);
@@ -1190,6 +1304,7 @@ struct App {
         /* Active Overlays (All backed by GC200 9-Tap Frosted Glass!) */
         if (overlay == OverlayMode::QUICK_DRAWER)        render_quick_drawer(frosted);
         else if (overlay == OverlayMode::BOOK_MENU)      render_book_menu(frosted);
+        else if (overlay == OverlayMode::BOOK_STATS)     render_book_stats(frosted);
         else if (overlay == OverlayMode::TOC)            render_toc(frosted);
         else if (overlay == OverlayMode::BOOKMARKS)      render_bookmarks(frosted);
         else if (overlay == OverlayMode::SCRUBBER)       render_scrubber(frosted);
@@ -1285,8 +1400,8 @@ struct App {
         const auto &pal = get_theme_palette(cfg.theme);
         const int W = gfx.width();
         const int H = gfx.height();
-        int mw = std::min(W - sx(24), sx(280));
-        int mh = std::min(H - sy(20), sy(164));
+        int mw = std::min(W - sx(24), sx(286));
+        int mh = std::min(H - sy(20), sy(216));
         int mx = (W - mw) / 2;
         int my = (H - mh) / 2;
         setup_frosted_box(fr, mx, my, mw, mh, pal);
@@ -1294,7 +1409,9 @@ struct App {
         fonts.draw_text(gfx, mx + sx(14), my + sy(10), "Library Menu", 13, pal.text, STYLE_BOLD, 255, true);
         gfx.draw_hline(mx + sx(10), my + sy(30), mw - sx(20), pal.border, 150);
 
-        std::string items[5] = {
+        std::string items[7] = {
+            lib_search_query.empty() ? "Search Library (Title / Author)" : ("Clear Search (\"" + lib_search_query + "\")"),
+            "Book Details & Status",
             std::string("View: ") + (cfg.lib_grid_view ? "Cover Shelf Grid" : "Classic List"),
             std::string("Sort By: ") + sort_mode_name(cfg.lib_sort_mode),
             "Browse All Highlights",
@@ -1302,7 +1419,7 @@ struct App {
             "Quit E-Reader+"
         };
         int row_h = sy(24);
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 7; i++) {
             int ry = my + sy(36) + i * row_h;
             bool sel = (i == lib_menu_sel);
             if (sel) gfx.fill_rounded_rect(mx + sx(8), ry - 1, mw - sx(16), row_h - 2, 6, pal.accent, 230);
@@ -1310,6 +1427,118 @@ struct App {
                             sel ? ColorRGB{255,255,255} : pal.text,
                             sel ? STYLE_BOLD : STYLE_REGULAR, 255, true, mw - sx(32));
         }
+    }
+
+    void render_book_info(FrostedRegion &fr) {
+        if (book_info_idx < 0 || book_info_idx >= (int)library.size()) return;
+        const auto &e = library[book_info_idx];
+        const auto &pal = get_theme_palette(cfg.theme);
+        const int W = gfx.width();
+        const int H = gfx.height();
+        int mw = std::min(W - sx(18), sx(340));
+        int mh = std::min(H - sy(18), sy(224));
+        int mx = (W - mw) / 2;
+        int my = (H - mh) / 2;
+        setup_frosted_box(fr, mx, my, mw, mh, pal);
+
+        int cov_w = sx(74), cov_h = sy(108);
+        draw_cover_thumb(e, mx + sx(14), my + sy(14), cov_w, cov_h, pal);
+
+        int tx = mx + sx(14) + cov_w + sx(12);
+        int tw = mx + mw - tx - sx(12);
+        fonts.draw_text(gfx, tx, my + sy(14), e.title, 13, pal.text, STYLE_BOLD, 255, false, tw);
+        fonts.draw_text(gfx, tx, my + sy(34), e.author, 11, pal.text_muted, STYLE_ITALIC, 235, false, tw);
+
+        char l1[96], l2[96], l3[96];
+        std::snprintf(l1, sizeof(l1), "%s  •  %d%% %s",
+                      format_name_short(e.format), (int)(e.progress_pct + 0.5f),
+                      e.finished ? "(Finished)" : (e.progress_pct > 0.1f ? "(Reading)" : "(Unread)"));
+        std::snprintf(l2, sizeof(l2), "Time Read: %s  •  %zu hl  %zu bm",
+                      e.read_seconds > 0 ? format_duration_hm(e.read_seconds).c_str() : "0m",
+                      e.highlights.size(), e.bookmarks.size());
+        if (book_info_baked_cnt > 0) {
+            std::snprintf(l3, sizeof(l3), "Baked Audio: %d clips (%.1f MB)",
+                          book_info_baked_cnt, (double)book_info_baked_bytes / 1048576.0);
+        } else {
+            std::snprintf(l3, sizeof(l3), "Audio: Live Dual-Core Kokoro Nano");
+        }
+        fonts.draw_text(gfx, tx, my + sy(56), l1, 10, pal.accent, STYLE_BOLD, 245, true, tw);
+        fonts.draw_text(gfx, tx, my + sy(74), l2, 10, pal.text, STYLE_REGULAR, 235, true, tw);
+        fonts.draw_text(gfx, tx, my + sy(92), l3, 10,
+                        book_info_baked_cnt > 0 ? ColorRGB{76, 175, 118} : pal.text_muted, STYLE_BOLD, 240, true, tw);
+
+        /* Progress Bar */
+        int pby = my + sy(134);
+        int pbh = std::max(4, sy(6));
+        gfx.fill_rounded_rect(mx + sx(14), pby, mw - sx(28), pbh, 3, pal.border, 170);
+        int fw = (int)(((float)(mw - sx(28)) * std::min(100.0f, e.progress_pct)) / 100.0f);
+        if (fw > 0) gfx.fill_rounded_rect(mx + sx(14), pby, std::max(4, fw), pbh, 3, pal.accent, 255);
+
+        gfx.draw_hline(mx + sx(10), my + mh - sy(54), mw - sx(20), pal.border, 145);
+        fonts.draw_text(gfx, mx + sx(14), my + mh - sy(46),
+                        "A: Open Book    Y: Toggle Finished", 10, pal.text, STYLE_BOLD, 245, true, mw - sx(28));
+        fonts.draw_text(gfx, mx + sx(14), my + mh - sy(26),
+                        book_info_reset_armed ? "Press X again to RESET progress to 0%!" : "X: Reset Progress    B: Close",
+                        10, book_info_reset_armed ? pal.ribbon : pal.text_muted, STYLE_BOLD, 235, true, mw - sx(28));
+    }
+
+    void render_book_stats(FrostedRegion &fr) {
+        const auto &pal = get_theme_palette(cfg.theme);
+        const int W = gfx.width();
+        const int H = gfx.height();
+        int mw = std::min(W - sx(20), sx(320));
+        int mh = std::min(H - sy(20), sy(214));
+        int mx = (W - mw) / 2;
+        int my = (H - mh) / 2;
+        setup_frosted_box(fr, mx, my, mw, mh, pal);
+
+        fonts.draw_text(gfx, mx + sx(14), my + sy(10), "Reading Stats", 13, pal.text, STYLE_BOLD, 255, true);
+        gfx.draw_hline(mx + sx(10), my + sy(30), mw - sx(20), pal.border, 150);
+
+        float pct = compute_book_progress();
+        float cpm = estimate_reading_cpm();
+        int wpm = std::max(80, (int)(cpm / 5.4f + 0.5f));
+        uint32_t ch_tot = (cur_chapter >= 0 && cur_chapter < (int)book.chapters.size())
+                          ? book.chapters[cur_chapter].total_chars : 0;
+        uint32_t ch_pos = (cur_page >= 0 && cur_page < (int)pages.size()) ? pages[cur_page].start_offset : 0;
+        uint32_t rem_ch = (ch_tot > ch_pos) ? (ch_tot - ch_pos) : 0;
+        uint32_t ch_sec = (uint32_t)((float)rem_ch / (cpm / 60.0f));
+        uint64_t rem_bk = (uint64_t)((100.0f - pct) * (float)book.total_book_chars / 100.0f);
+        uint32_t bk_sec = (uint32_t)((float)rem_bk / (cpm / 60.0f));
+
+        uint32_t rsec = 0;
+        size_t n_hl = 0, n_bm = 0;
+        if (active_lib_idx >= 0 && active_lib_idx < (int)library.size()) {
+            rsec = library[active_lib_idx].read_seconds;
+            n_hl = library[active_lib_idx].highlights.size();
+            n_bm = library[active_lib_idx].bookmarks.size();
+        }
+
+        char r1[96], r2[96], r3[96], r4[96], r5[96], r6[96];
+        std::snprintf(r1, sizeof(r1), "Progress: %.1f%%  (Ch %d/%zu, Pg %d/%zu)",
+                      pct, cur_chapter + 1, book.chapters.size(), cur_page + 1, pages.size());
+        std::snprintf(r2, sizeof(r2), "Time Read: %s  •  Pace: ~%d WPM",
+                      rsec > 0 ? format_duration_hm(rsec).c_str() : "<1m", wpm);
+        std::snprintf(r3, sizeof(r3), "Left in Chapter: ~%s", format_duration_hm(ch_sec).c_str());
+        std::snprintf(r4, sizeof(r4), "Left in Book: ~%s", format_duration_hm(bk_sec).c_str());
+        std::snprintf(r5, sizeof(r5), "Saved: %zu highlights • %zu bookmarks", n_hl, n_bm);
+        if (book_info_baked_cnt > 0) {
+            std::snprintf(r6, sizeof(r6), "Baked Audio: %d clips (%.1f MB)",
+                          book_info_baked_cnt, (double)book_info_baked_bytes / 1048576.0);
+        } else {
+            std::snprintf(r6, sizeof(r6), "Baked Audio: None (Live Kokoro Nano)");
+        }
+
+        const char *lines[6] = { r1, r2, r3, r4, r5, r6 };
+        int ry = my + sy(38);
+        for (int i = 0; i < 6; i++) {
+            ColorRGB c = (i == 0) ? pal.accent : ((i == 5 && book_info_baked_cnt > 0) ? ColorRGB{76, 175, 118} : pal.text);
+            fonts.draw_text(gfx, mx + sx(14), ry + i * sy(22), lines[i], 11, c,
+                            (i == 0 || i == 5) ? STYLE_BOLD : STYLE_REGULAR, 245, true, mw - sx(28));
+        }
+
+        gfx.draw_hline(mx + sx(10), my + mh - sy(24), mw - sx(20), pal.border, 140);
+        fonts.draw_text(gfx, mx + sx(14), my + mh - sy(18), "Press A or B to return to book", 10, pal.text_muted, STYLE_REGULAR, 230, true);
     }
 
     void render_book_menu(FrostedRegion &fr) {
@@ -1329,6 +1558,7 @@ struct App {
             "Search in Book",
             "Highlight Passage",
             "Browse Highlights",
+            "Reading Stats & ETA",
             "Scan Unfamiliar Names",
             "Pre-Bake Current Chapter",
             "Pre-Bake Whole Book",
@@ -1926,6 +2156,13 @@ struct App {
             hl_filter_query = val;
             rebuild_highlights_view();
             overlay = OverlayMode::HIGHLIGHTS;
+        } else if (osk_purpose == OskPurpose::LIBRARY_SEARCH) {
+            lib_search_query = val;
+            rebuild_library_filter();
+            overlay = OverlayMode::NONE;
+            if (!val.empty()) {
+                show_toast("Found " + std::to_string(filtered_indices.size()) + " book(s)", 1300);
+            }
         } else if (osk_purpose == OskPurpose::PRON_OVERRIDE) {
             if (!val.empty() && !osk_target_word.empty()) {
                 if (lib.upsert_pronunciation(osk_target_word, val)) {
@@ -2074,19 +2311,76 @@ struct App {
             return;
         }
 
+        /* Shelf Book Details Card */
+        if (overlay == OverlayMode::BOOK_INFO) {
+            if (a == Act::B || a == Act::START) {
+                book_info_reset_armed = false;
+                overlay = OverlayMode::NONE;
+                dirty = true;
+                return;
+            }
+            if (book_info_idx >= 0 && book_info_idx < (int)library.size()) {
+                auto &e = library[book_info_idx];
+                if (a == Act::A) {
+                    book_info_reset_armed = false;
+                    overlay = OverlayMode::NONE;
+                    open_book(book_info_idx);
+                    return;
+                }
+                if (a == Act::Y) {
+                    book_info_reset_armed = false;
+                    e.finished = !e.finished;
+                    if (e.finished) e.progress_pct = 100.0f;
+                    else if (e.progress_pct >= 99.5f) e.progress_pct = 0.0f;
+                    lib.save_book_state(e);
+                    rebuild_library_filter();
+                    show_toast(e.finished ? "Marked as Finished!" : "Marked as Unfinished", 1300);
+                    dirty = true;
+                    return;
+                }
+                if (a == Act::X) {
+                    if (!book_info_reset_armed) {
+                        book_info_reset_armed = true;
+                        dirty = true;
+                    } else {
+                        book_info_reset_armed = false;
+                        e.last_chapter = 0;
+                        e.last_offset  = 0;
+                        e.progress_pct = 0.0f;
+                        e.finished     = false;
+                        lib.save_book_state(e);
+                        rebuild_library_filter();
+                        show_toast("Progress reset to 0%", 1400);
+                        dirty = true;
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
+        /* Reader Reading Stats Modal */
+        if (overlay == OverlayMode::BOOK_STATS) {
+            if (a == Act::A || a == Act::B || a == Act::START) {
+                overlay = OverlayMode::NONE;
+                dirty = true;
+            }
+            return;
+        }
+
         /* Library Menu */
         if (overlay == OverlayMode::LIB_MENU) {
-            const int n = 5;
+            const int n = 7;
             if (a == Act::UP)   { lib_menu_sel = (lib_menu_sel + n - 1) % n; dirty = true; return; }
             if (a == Act::DOWN) { lib_menu_sel = (lib_menu_sel + 1) % n; dirty = true; return; }
             if (a == Act::B || a == Act::START) { overlay = OverlayMode::NONE; dirty = true; return; }
             if (a == Act::A || a == Act::LEFT || a == Act::RIGHT) {
-                if (lib_menu_sel == 0) {
+                if (lib_menu_sel == 2) {
                     cfg.lib_grid_view = !cfg.lib_grid_view;
                     lib.save_config(cfg);
                     lib_scroll = 0;
                     dirty = true;
-                } else if (lib_menu_sel == 1) {
+                } else if (lib_menu_sel == 3) {
                     int d = (a == Act::LEFT) ? -1 : +1;
                     cfg.lib_sort_mode = (cfg.lib_sort_mode + d + 4) % 4;
                     lib.save_config(cfg);
@@ -2094,14 +2388,31 @@ struct App {
                     dirty = true;
                 } else if (a == Act::A) {
                     overlay = OverlayMode::NONE;
-                    if (lib_menu_sel == 2) {
+                    if (lib_menu_sel == 0) {
+                        if (!lib_search_query.empty()) {
+                            lib_search_query.clear();
+                            rebuild_library_filter();
+                            show_toast("Search cleared", 1000);
+                        } else {
+                            open_osk(OskPurpose::LIBRARY_SEARCH, "Search Books (Title / Author)", "", OverlayMode::NONE);
+                        }
+                    } else if (lib_menu_sel == 1) {
+                        if (!filtered_indices.empty()) {
+                            book_info_idx = filtered_indices[lib_sel];
+                            book_info_reset_armed = false;
+                            ensure_tts_initialized(true);
+                            book_info_baked_bytes = 0;
+                            book_info_baked_cnt = tts.count_baked_files(library[book_info_idx].id, &book_info_baked_bytes);
+                            overlay = OverlayMode::BOOK_INFO;
+                        }
+                    } else if (lib_menu_sel == 4) {
                         hl_browse_all_books = true;
                         hl_filter_query.clear();
                         rebuild_highlights_view();
                         overlay = OverlayMode::HIGHLIGHTS;
-                    } else if (lib_menu_sel == 3) {
+                    } else if (lib_menu_sel == 5) {
                         overlay = OverlayMode::QUICK_DRAWER;
-                    } else if (lib_menu_sel == 4) {
+                    } else if (lib_menu_sel == 6) {
                         running = false;
                     }
                     dirty = true;
@@ -2190,7 +2501,7 @@ struct App {
 
         /* Reader Overlays */
         if (overlay == OverlayMode::BOOK_MENU) {
-            const int n = 16;
+            const int n = 17;
             if (a == Act::UP)   { menu_sel = (menu_sel + n - 1) % n; dirty = true; return; }
             if (a == Act::DOWN) { menu_sel = (menu_sel + 1) % n; dirty = true; return; }
             if (a == Act::B || a == Act::START) { overlay = OverlayMode::NONE; dirty = true; return; }
@@ -2216,7 +2527,13 @@ struct App {
                         rebuild_highlights_view();
                         overlay = OverlayMode::HIGHLIGHTS;
                         break;
-                    case 3: {
+                    case 3:
+                        ensure_tts_initialized(true);
+                        book_info_baked_bytes = 0;
+                        book_info_baked_cnt = tts.count_baked_files(book.id, &book_info_baked_bytes);
+                        overlay = OverlayMode::BOOK_STATS;
+                        break;
+                    case 4: {
                         ensure_tts_initialized();
                         show_toast("Scanning book names...", 1000);
                         for (int ci = 0; ci < (int)book.chapters.size(); ci++) ensure_chapter_loaded(book, ci);
@@ -2226,9 +2543,9 @@ struct App {
                         overlay = OverlayMode::OOV_SCANNER;
                         break;
                     }
-                    case 4:
-                    case 5: {
-                        bool whole_book = (menu_sel == 5);
+                    case 5:
+                    case 6: {
+                        bool whole_book = (menu_sel == 6);
                         ensure_tts_initialized();
                         tts.set_active_book_id(book.id);
                         std::vector<SpeechChunk> all_chunks;
@@ -2257,7 +2574,7 @@ struct App {
                         }
                         break;
                     }
-                    case 6: {
+                    case 7: {
                         ensure_tts_initialized(true);
                         uint64_t bytes = 0;
                         int cnt = tts.count_baked_files(book.id, &bytes);
@@ -2272,17 +2589,17 @@ struct App {
                         }
                         break;
                     }
-                    case 7: toc_sel = cur_chapter; overlay = OverlayMode::TOC; break;
-                    case 8:
+                    case 8: toc_sel = cur_chapter; overlay = OverlayMode::TOC; break;
+                    case 9:
                         has_return_crumb = true;
                         crumb_chapter = cur_chapter;
                         crumb_offset  = current_offset();
                         overlay = OverlayMode::SCRUBBER;
                         break;
-                    case 9: bm_sel = 0; overlay = OverlayMode::BOOKMARKS; break;
-                    case 10: toggle_bookmark(); break;
-                    case 11: dict_word_idx = 0; overlay = OverlayMode::DICTIONARY; break;
-                    case 12: {
+                    case 10: bm_sel = 0; overlay = OverlayMode::BOOKMARKS; break;
+                    case 11: toggle_bookmark(); break;
+                    case 12: dict_word_idx = 0; overlay = OverlayMode::DICTIONARY; break;
+                    case 13: {
                         const auto &pg = pages[cur_page];
                         if (!pg.footnote_ids.empty()) {
                             auto it = book.footnotes.find(pg.footnote_ids[0]);
@@ -2294,15 +2611,15 @@ struct App {
                         }
                         break;
                     }
-                    case 13: enter_pocket_audiobook_mode(); break;
-                    case 14:
+                    case 14: enter_pocket_audiobook_mode(); break;
+                    case 15:
                         tts.stop();
                         persist_active_book();
                         screen = ScreenMode::LIBRARY;
                         lib.scan_library(library);
                         rebuild_library_filter();
                         break;
-                    case 15: running = false; break;
+                    case 16: running = false; break;
                 }
                 dirty = true;
             }

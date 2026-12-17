@@ -1077,64 +1077,266 @@ static void palmdoc_lz77_decompress(const uint8_t *src, size_t len, std::string 
     }
 }
 
+struct MobiMeta {
+    std::string title;
+    std::string author;
+    uint16_t compression = 0;
+    uint16_t text_recs   = 0;
+    uint16_t encryption  = 0;
+    uint32_t first_img   = 0xFFFFFFFFU;
+    uint32_t cover_off   = 0xFFFFFFFFU;
+    uint32_t thumb_off   = 0xFFFFFFFFU;
+    std::vector<uint32_t> rec_off;
+};
+
+static bool parse_mobi_meta_from_buf(const uint8_t *buf, size_t sz, const std::string &path, MobiMeta &m) {
+    if (sz < 96) return false;
+    uint16_t num_records = be16(buf + 76);
+    if (num_records < 2 || 78 + (size_t)num_records * 8 > sz) return false;
+
+    m.rec_off.resize(num_records + 1);
+    for (int i = 0; i < num_records; i++) {
+        m.rec_off[i] = be32(buf + 78 + i * 8);
+    }
+    m.rec_off[num_records] = (uint32_t)sz;
+
+    if (m.rec_off[0] + 16 > sz) return false;
+    const uint8_t *hdr0 = buf + m.rec_off[0];
+    size_t hdr0_sz = (m.rec_off[1] > m.rec_off[0] && m.rec_off[1] <= sz)
+                   ? (m.rec_off[1] - m.rec_off[0]) : (sz - m.rec_off[0]);
+
+    m.compression = be16(hdr0 + 0);
+    m.text_recs   = be16(hdr0 + 8);
+    m.encryption  = be16(hdr0 + 12);
+
+    char pdb_name[33];
+    std::memcpy(pdb_name, buf, 32);
+    pdb_name[32] = '\0';
+    m.title = trim(pdb_name);
+    for (char &c : m.title) if (c == '_') c = ' ';
+    if (m.title.empty()) m.title = basename_no_ext(path);
+    m.author = "MOBI Book";
+
+    if (hdr0_sz >= 132 && std::memcmp(hdr0 + 16, "MOBI", 4) == 0) {
+        uint32_t mobi_hdr_len = be32(hdr0 + 20);
+        uint32_t fn_off       = be32(hdr0 + 84);
+        uint32_t fn_len       = be32(hdr0 + 88);
+        if (fn_len > 0 && fn_len < 256 && fn_off + fn_len <= hdr0_sz) {
+            std::string ft = trim(ensure_utf8(std::string((const char *)(hdr0 + fn_off), fn_len)));
+            if (!ft.empty()) m.title = ft;
+        }
+        m.first_img = be32(hdr0 + 108);
+        uint32_t exth_flags = be32(hdr0 + 128);
+        if ((exth_flags & 0x40U) && mobi_hdr_len >= 16 && 16 + mobi_hdr_len + 12 <= hdr0_sz) {
+            const uint8_t *exth = hdr0 + 16 + mobi_hdr_len;
+            size_t exth_avail = hdr0_sz - (16 + mobi_hdr_len);
+            if (std::memcmp(exth, "EXTH", 4) == 0) {
+                uint32_t exth_count = be32(exth + 8);
+                size_t p = 12;
+                for (uint32_t i = 0; i < exth_count && p + 8 <= exth_avail; i++) {
+                    uint32_t rtype = be32(exth + p);
+                    uint32_t rlen  = be32(exth + p + 4);
+                    if (rlen < 8 || p + rlen > exth_avail) break;
+                    const uint8_t *rdata = exth + p + 8;
+                    size_t dlen = rlen - 8;
+                    if (rtype == 100 && dlen > 0 && dlen < 256) {
+                        std::string au = trim(ensure_utf8(std::string((const char *)rdata, dlen)));
+                        if (!au.empty()) m.author = au;
+                    } else if (rtype == 503 && dlen > 0 && dlen < 256) {
+                        std::string ut = trim(ensure_utf8(std::string((const char *)rdata, dlen)));
+                        if (!ut.empty()) m.title = ut;
+                    } else if (rtype == 201 && dlen == 4) {
+                        m.cover_off = be32(rdata);
+                    } else if (rtype == 202 && dlen == 4) {
+                        m.thumb_off = be32(rdata);
+                    }
+                    p += rlen;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool extract_mobi_cover_bytes(FILE *fp, const MobiMeta &m, std::vector<uint8_t> &out) {
+    if (!fp || m.first_img == 0xFFFFFFFFU) return false;
+    uint32_t off = (m.cover_off != 0xFFFFFFFFU) ? m.cover_off : m.thumb_off;
+    if (off == 0xFFFFFFFFU) return false;
+    uint64_t ridx = (uint64_t)m.first_img + (uint64_t)off;
+    if (ridx + 1 >= m.rec_off.size()) return false;
+    uint32_t ro = m.rec_off[(size_t)ridx];
+    uint32_t re = m.rec_off[(size_t)ridx + 1];
+    if (re <= ro || (re - ro) < 32 || (re - ro) > 4 * 1024 * 1024) return false;
+    std::vector<uint8_t> img(re - ro);
+    if (std::fseek(fp, (long)ro, SEEK_SET) != 0) return false;
+    if (std::fread(img.data(), 1, img.size(), fp) != img.size()) return false;
+    /* Verify JPEG (FF D8), PNG (89 50 4E 47), or GIF (47 49 46) magic */
+    bool valid_img = (img[0] == 0xFF && img[1] == 0xD8) ||
+                     (img[0] == 0x89 && img[1] == 0x50 && img[2] == 0x4E && img[3] == 0x47) ||
+                     (img[0] == 'G'  && img[1] == 'I'  && img[2] == 'F');
+    if (!valid_img) return false;
+    out = std::move(img);
+    return true;
+}
+
+static bool scan_mobi_metadata(const std::string &path, LibraryEntry &out_entry) {
+    FILE *fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    std::fseek(fp, 0, SEEK_END);
+    long fsz = std::ftell(fp);
+    if (fsz < 96) { std::fclose(fp); return false; }
+    /* Read header + record 0 (first min(fsz, 64 KB) is always plenty for PDB + EXTH) */
+    size_t head_sz = (size_t)std::min<long>(fsz, 65536L);
+    std::vector<uint8_t> head(head_sz);
+    std::fseek(fp, 0, SEEK_SET);
+    if (std::fread(head.data(), 1, head_sz, fp) != head_sz) { std::fclose(fp); return false; }
+
+    MobiMeta m;
+    /* Temporarily supply full file size for record bounds */
+    uint16_t num_records = be16(head.data() + 76);
+    if (num_records < 2 || 78 + (size_t)num_records * 8 > head_sz) {
+        /* Large record table: read exact header up to record 1 */
+        size_t need = 78 + (size_t)num_records * 8 + 8192;
+        if (need > (size_t)fsz) need = (size_t)fsz;
+        head.resize(need);
+        std::fseek(fp, 0, SEEK_SET);
+        if (std::fread(head.data(), 1, need, fp) != need) { std::fclose(fp); return false; }
+    }
+    if (!parse_mobi_meta_from_buf(head.data(), head.size(), path, m)) {
+        std::fclose(fp);
+        return false;
+    }
+    m.rec_off.back() = (uint32_t)fsz;
+    if (!m.title.empty())  out_entry.title  = m.title;
+    if (!m.author.empty()) out_entry.author = m.author;
+    extract_mobi_cover_bytes(fp, m, out_entry.cover_bytes);
+    std::fclose(fp);
+    return true;
+}
+
 static bool load_mobi(const std::string &path, Book &book) {
     std::string raw;
     if (!read_file_all(path, raw) || raw.size() < 96) return false;
     const uint8_t *buf = (const uint8_t *)raw.data();
 
-    uint16_t num_records = be16(buf + 76);
-    if (num_records < 2 || 78 + (size_t)num_records * 8 > raw.size()) return false;
+    MobiMeta m;
+    if (!parse_mobi_meta_from_buf(buf, raw.size(), path, m)) return false;
+    if (m.encryption != 0) return false; /* DRM encrypted MOBI not supported */
+    if (m.compression != 1 && m.compression != 2) return false; /* Only Plain & PalmDOC LZ77 */
 
-    std::vector<uint32_t> rec_off(num_records + 1);
-    for (int i = 0; i < num_records; i++) {
-        rec_off[i] = be32(buf + 78 + i * 8);
-    }
-    rec_off[num_records] = (uint32_t)raw.size();
+    book.title  = m.title;
+    book.author = m.author;
 
-    if (rec_off[0] + 16 > raw.size()) return false;
-    const uint8_t *hdr0 = buf + rec_off[0];
-    uint16_t compression = be16(hdr0 + 0);
-    uint16_t text_recs   = be16(hdr0 + 8);
-    uint16_t encryption  = be16(hdr0 + 12);
-    if (encryption != 0) return false; /* DRM encrypted MOBI not supported */
-    if (compression != 1 && compression != 2) return false; /* Only Plain & PalmDOC LZ77 */
-
-    /* Extract PDB title from header */
-    char pdb_name[33];
-    std::memcpy(pdb_name, buf, 32);
-    pdb_name[32] = '\0';
-    book.title = trim(pdb_name);
-    if (book.title.empty()) book.title = basename_no_ext(path);
-    book.author = "MOBI Book";
-
-    /* Optional MOBI full title at hdr0+84/88 */
-    if (rec_off[0] + 100 <= raw.size() && std::memcmp(hdr0 + 16, "MOBI", 4) == 0) {
-        uint32_t fn_off = be32(hdr0 + 84);
-        uint32_t fn_len = be32(hdr0 + 88);
-        if (fn_len > 0 && fn_len < 256 && rec_off[0] + fn_off + fn_len <= raw.size()) {
-            book.title = trim(std::string((const char *)(hdr0 + fn_off), fn_len));
+    /* Extract embedded cover bytes directly from raw buffer */
+    if (m.first_img != 0xFFFFFFFFU) {
+        uint32_t off = (m.cover_off != 0xFFFFFFFFU) ? m.cover_off : m.thumb_off;
+        if (off != 0xFFFFFFFFU) {
+            uint64_t ridx = (uint64_t)m.first_img + (uint64_t)off;
+            if (ridx + 1 < m.rec_off.size()) {
+                uint32_t ro = m.rec_off[(size_t)ridx];
+                uint32_t re = m.rec_off[(size_t)ridx + 1];
+                if (re > ro && re <= raw.size() && (re - ro) >= 32) {
+                    book.cover_bytes.assign(buf + ro, buf + re);
+                }
+            }
         }
     }
 
     std::string html;
     html.reserve(256 * 1024);
-    int max_rec = std::min<int>(text_recs, num_records - 1);
+    int num_records = (int)m.rec_off.size() - 1;
+    int max_rec = std::min<int>(m.text_recs, num_records - 1);
     for (int r = 1; r <= max_rec; r++) {
-        if (rec_off[r] >= rec_off[r + 1] || rec_off[r + 1] > raw.size()) break;
-        size_t rlen = rec_off[r + 1] - rec_off[r];
-        if (compression == 1) {
-            html.append((const char *)(buf + rec_off[r]), rlen);
+        if (m.rec_off[r] >= m.rec_off[r + 1] || m.rec_off[r + 1] > raw.size()) break;
+        size_t rlen = m.rec_off[r + 1] - m.rec_off[r];
+        if (m.compression == 1) {
+            html.append((const char *)(buf + m.rec_off[r]), rlen);
         } else {
-            palmdoc_lz77_decompress(buf + rec_off[r], rlen, html);
+            palmdoc_lz77_decompress(buf + m.rec_off[r], rlen, html);
         }
     }
 
-    Chapter ch;
-    ch.title = book.title;
-    parse_html_into_chapter(html, "", ch, book.footnotes);
-    book.total_book_chars = ch.total_chars;
-    book.chapters.push_back(std::move(ch));
-    return !book.chapters[0].paragraphs.empty();
+    /* Split MOBI HTML into chapters on <mbp:pagebreak ...> markers! */
+    std::string low_html = to_lower(html);
+    std::vector<std::string> sections;
+    size_t pos = 0;
+    while (pos < html.size()) {
+        size_t pb = low_html.find("<mbp:pagebreak", pos);
+        if (pb == std::string::npos) {
+            sections.push_back(html.substr(pos));
+            break;
+        }
+        sections.push_back(html.substr(pos, pb - pos));
+        size_t gt = low_html.find('>', pb);
+        pos = (gt == std::string::npos) ? html.size() : (gt + 1);
+    }
+
+    auto derive_ch_title = [](const Chapter &ch, int idx) -> std::string {
+        for (const auto &p : ch.paragraphs) {
+            if (p.kind == ParaKind::CHAPTER_TITLE || p.kind == ParaKind::HEADING) {
+                std::string t = trim(p.text);
+                if (!t.empty()) return (t.size() > 64) ? (t.substr(0, 61) + "...") : t;
+            }
+        }
+        if (!ch.paragraphs.empty()) {
+            std::string t = trim(ch.paragraphs[0].text);
+            if (!t.empty() && t.size() <= 56) return t;
+        }
+        return "Section " + std::to_string(idx + 1);
+    };
+
+    if (sections.size() > 1 && sections.size() <= 400) {
+        for (const auto &sec : sections) {
+            Chapter ch;
+            parse_html_into_chapter(sec, "", ch, book.footnotes);
+            if (ch.paragraphs.empty()) continue;
+            /* Merge tiny <= 40-char stub sections (e.g. lone pagebreak ornaments) into previous */
+            if (!book.chapters.empty() && ch.total_chars < 40 && ch.paragraphs.size() <= 1 &&
+                ch.paragraphs[0].kind != ParaKind::CHAPTER_TITLE) {
+                continue;
+            }
+            ch.title = derive_ch_title(ch, (int)book.chapters.size());
+            book.total_book_chars += ch.total_chars;
+            book.chapters.push_back(std::move(ch));
+        }
+    }
+
+    /* Fallback: if no <mbp:pagebreak> (or too many micro-splits), parse & split by CHAPTER_TITLE */
+    if (book.chapters.empty()) {
+        Chapter full;
+        parse_html_into_chapter(html, "", full, book.footnotes);
+        if (full.paragraphs.empty()) return false;
+
+        int heading_count = 0;
+        for (const auto &p : full.paragraphs) {
+            if (p.kind == ParaKind::CHAPTER_TITLE) heading_count++;
+        }
+        if (heading_count >= 2 && heading_count <= 250) {
+            Chapter cur;
+            for (auto &p : full.paragraphs) {
+                if (p.kind == ParaKind::CHAPTER_TITLE && !cur.paragraphs.empty() && cur.total_chars > 120) {
+                    finalize_chapter_offsets(cur);
+                    cur.title = derive_ch_title(cur, (int)book.chapters.size());
+                    book.total_book_chars += cur.total_chars;
+                    book.chapters.push_back(std::move(cur));
+                    cur = Chapter();
+                }
+                cur.total_chars += (uint32_t)p.text.size() + 2;
+                cur.paragraphs.push_back(std::move(p));
+            }
+            if (!cur.paragraphs.empty()) {
+                finalize_chapter_offsets(cur);
+                cur.title = derive_ch_title(cur, (int)book.chapters.size());
+                book.total_book_chars += cur.total_chars;
+                book.chapters.push_back(std::move(cur));
+            }
+        } else {
+            full.title = book.title;
+            book.total_book_chars = full.total_chars;
+            book.chapters.push_back(std::move(full));
+        }
+    }
+    return !book.chapters.empty();
 }
 
 /* =========================================================================
@@ -1167,11 +1369,15 @@ bool scan_book_metadata(const std::string &path, LibraryEntry &out_entry) {
         return true;
     }
 
+    if (fmt == BookFormat::MOBI) {
+        scan_mobi_metadata(path, out_entry);
+        return true;
+    }
+
     if (fmt == BookFormat::TXT)      out_entry.author = "Plain Text";
     if (fmt == BookFormat::MARKDOWN) out_entry.author = "Markdown";
     if (fmt == BookFormat::FB2)      out_entry.author = "FictionBook";
     if (fmt == BookFormat::HTML)     out_entry.author = "HTML Document";
-    if (fmt == BookFormat::MOBI)     out_entry.author = "MOBI Book";
     return true;
 }
 

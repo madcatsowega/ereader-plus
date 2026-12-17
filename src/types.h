@@ -261,6 +261,7 @@ struct LibraryEntry {
     uint64_t    last_opened  = 0;
     uint32_t    read_seconds = 0;
     bool        finished     = false;
+    bool        has_baked_audio = false;
     std::vector<Bookmark>  bookmarks;
     std::vector<Highlight> highlights;
     std::vector<uint8_t>   cover_bytes;

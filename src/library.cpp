@@ -290,6 +290,18 @@ void LibraryManager::scan_library(std::vector<LibraryEntry> &entries) const {
         LibraryEntry e;
         if (scan_book_metadata(f, e)) {
             load_book_state(e);
+            /* Fast O(1) check if this book has pre-baked audiobook clips in audiobooks/<id>/ */
+            std::string ab_dir = data_dir_ + "/audiobooks/" + e.id;
+            DIR *ad = opendir(ab_dir.c_str());
+            if (ad) {
+                while (struct dirent *ae = readdir(ad)) {
+                    if (ae->d_name[0] != '.') {
+                        e.has_baked_audio = true;
+                        break;
+                    }
+                }
+                closedir(ad);
+            }
             entries.push_back(std::move(e));
         }
     }

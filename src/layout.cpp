@@ -148,8 +148,8 @@ std::vector<LayoutPage> paginate_chapter(const Chapter &chapter,
             pl.x_start = x_base + (do_indent ? indent_w : 0);
             pl.max_w   = avail_w - (do_indent ? indent_w : 0);
             if (first_line) {
-                if (is_ch_title) pl.extra_top_pad = (pi == 0) ? body_lh : (body_lh * 3) / 4;
-                else if (is_heading) pl.extra_top_pad = body_lh / 2;
+                if (is_ch_title) pl.extra_top_pad = (pi == 0) ? (body_lh * 3) / 2 : body_lh;
+                else if (is_heading) pl.extra_top_pad = (body_lh * 2) / 3;
                 else if (is_quote) pl.extra_top_pad = body_lh / 3;
             }
 
