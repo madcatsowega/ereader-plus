@@ -112,3 +112,9 @@ make -j4 opk
 - **Kokoro Nano (`nano-edge-tts-standalone` v2.4)** — Created by `drmhse` (Mike Chumba), Apache-2.0 ([Hugging Face](https://huggingface.co/drmhse/nano-edge-tts-standalone))
 - **Bundled Fonts** — Linux Libertine / Biolinum (OFL), Liberation Sans (OFL), DejaVu Serif / Sans Mono (Bitstream Vera)
 - **RS-97 Plus Hardware Stack** — RetroFW 2.4+, `jz_aux.ko`, `gc200.ko`, SDL 2.30.11
+
+---
+
+## About This Project
+
+This is a personal hobby project built for my own RS-97 Plus using AI-assisted workflows, with all features and builds tested on real hardware. I'm sharing it as-is in case others find it useful, but I'm not accepting pull requests or providing ongoing support / issue triage. Feel free to fork the repository and adapt it however you like!
